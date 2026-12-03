@@ -116,7 +116,7 @@ export default function App() {
           <button className="nav" style={{ width: "100%", padding: "6px 8px" }} onClick={() => setAbout(true)}>
             <Icon d="M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 11v6M12 7.5v0" /><span className="label">{t("About")}</span>
           </button>
-          <div className="mono" style={{ paddingLeft: 8 }}>v0.2.0 · MIT</div>
+          <div className="mono" style={{ paddingLeft: 8 }}>v0.3.0 · MIT</div>
         </div>
       </aside>
       <main className="main">
@@ -420,11 +420,11 @@ function SettingsView({ snap, run, section }: { snap: Snapshot; run: Run; sectio
         </div>
       </div>}
       {section === "general" && <HomeCard snap={snap} run={run} />}
+      {section === "general" && <DomainCard snap={snap} run={run} />}
       {section === "general" && <div className="card">
         <div className="title">{t("Paths & behaviour")}</div>
         <div className="form">
           <label>{t("Document root (empty = home\\www)")}<input type="text" className="mono" value={s.www ?? ""} onChange={(e) => setS({ ...s, www: e.target.value || null })} /></label>
-          <label>{t("Domain suffix")}<input type="text" className="mono" value={s.tld} onChange={(e) => setS({ ...s, tld: e.target.value.replace(/^\./, "") })} /></label>
           <label>Extra binary folders (read-only, one per line)
             <textarea className="mono" rows={3} style={{ background: "var(--bg)", border: "1px solid var(--border)", borderRadius: 8, padding: 8, color: "inherit" }}
               value={s.extra_bin_roots.join("\n")} onChange={(e) => setS({ ...s, extra_bin_roots: e.target.value.split("\n").map((x) => x.trim()).filter(Boolean) })} />
@@ -572,7 +572,7 @@ function About({ onClose }: { onClose: () => void }) {
         <div className="modal-body">
           <img src="/logo.png" alt="" style={{ width: 64, height: 64, borderRadius: 14 }} />
           <div style={{ fontSize: 20, fontWeight: 700 }}>Wagon R</div>
-          <div className="muted" style={{ fontSize: 13 }}>{t("Version")} 0.2.0</div>
+          <div className="muted" style={{ fontSize: 13 }}>{t("Version")} 0.3.0</div>
           <div>{t("A fast, self-contained local web stack for Windows.")}</div>
           <div className="muted" style={{ fontSize: 13 }}>Made with <span style={{ color: "var(--err)" }}>❤️</span> by Leo</div>
           <div className="row" style={{ justifyContent: "center", marginTop: 6 }}>
@@ -1010,7 +1010,7 @@ function SettingsPage({ snap, run, busy, onBack, onAbout }: { snap: Snapshot; ru
           <button className="nav" style={{ width: "100%", padding: "6px 8px" }} onClick={onAbout}>
             <Icon d="M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 11v6M12 7.5v0" /><span className="label">{t("About")}</span>
           </button>
-          <div className="mono" style={{ paddingLeft: 8 }}>v0.2.0 · MIT</div>
+          <div className="mono" style={{ paddingLeft: 8 }}>v0.3.0 · MIT</div>
         </div>
       </aside>
       <main className="main">
@@ -1297,6 +1297,53 @@ function LaragonDataPick({ onPick }: { onPick: (p: string) => void }) {
           {f.label} · <span className="mono">{f.datadir}</span> {f.running && <span style={{ color: "var(--warn)" }}>· {t("MySQL running: stop it in Laragon first")}</span>}
         </button>
       ))}
+    </div>
+  );
+}
+function DomainCard({ snap, run }: { snap: Snapshot; run: Run }) {
+  const cur = snap.settings.tld;
+  const [v, setV] = useState(cur);
+  const [ask, setAsk] = useState(false);
+  const [res, setRes] = useState<{ tld: string; sites: number; hosts: string; ssl: boolean } | null>(null);
+  useEffect(() => setV(cur), [cur]);
+  const val = v.trim().replace(/^\.+/, "").toLowerCase();
+  const ok = /^[a-z0-9]([a-z0-9-]{0,22}[a-z0-9])?$/.test(val) && val.length >= 2;
+  const sample = snap.sites[0]?.name ?? "blog";
+  const presets = ["wgt", "test", "localhost"];
+  const apply = () => { setAsk(false); run("tld", async () => setRes(await invoke("set_tld", { tld: val })), `${t("Sites now use")} .${val}`); };
+  return (
+    <div className="card">
+      <div className="title">{t("Local development domain")}</div>
+      <div style={{ padding: "12px 16px", display: "grid", gap: 10 }}>
+        <span className="muted" style={{ fontSize: 13 }}>{t("Every folder in www becomes <folder>.<domain>. Changing it moves all sites to the new domain.")}</span>
+        <div className="row" style={{ gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          <span className="tld-input"><span className="mono muted">{sample}.</span>
+            <input className="mono" value={v} onChange={(e) => setV(e.target.value)} aria-label={t("Local development domain")} spellCheck={false} /></span>
+          <div className="seg">
+            {presets.map((p) => <button key={p} className={val === p ? "on" : ""} onClick={() => setV(p)}>.{p}</button>)}
+          </div>
+          <button className="btn primary" disabled={!ok || val === cur} onClick={() => setAsk(true)}>{t("Apply to all sites")}</button>
+        </div>
+        {!ok && v && <span className="msg warn">{t("Use 2-24 letters, digits or dashes, e.g. wgt or test.")}</span>}
+        <span className="muted" style={{ fontSize: 12 }}>{t("Now")}: <b className="mono">{sample}.{cur}</b>{val !== cur && ok && <> → <b className="mono" style={{ color: "var(--accent)" }}>{sample}.{val}</b></>}
+          {" · "}{t("Avoid .dev, .app and .local (browsers force HTTPS / slow mDNS).")}</span>
+        {res && <span className="msg" style={{ color: "var(--accent)" }}>{res.sites} {t("sites moved to")} .{res.tld} · hosts: {res.hosts}{res.ssl ? " · HTTPS ✓" : ""}</span>}
+      </div>
+      {ask && (
+        <div className="modal-bg" onClick={() => setAsk(false)}>
+          <div className="modal" role="alertdialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head"><span>{t("Move all sites to")} .{val}?</span></div>
+            <div style={{ padding: "14px 18px", display: "grid", gap: 8, fontSize: 13 }}>
+              <span className="mono">{snap.sites.length} {t("sites")}: *.{cur} → *.{val}</span>
+              <span className="muted">{t("Wagon R rewrites the virtual hosts, restarts Apache/Nginx if they run, renews the HTTPS certificate and updates its block in the Windows hosts file (Windows asks for admin). Public shares stop. Bookmarks and app URLs that use the old domain must be updated (e.g. WordPress siteurl).")}</span>
+            </div>
+            <div className="row" style={{ justifyContent: "flex-end", gap: 8, padding: "0 18px 16px" }}>
+              <button className="btn" autoFocus onClick={() => setAsk(false)}>{t("Cancel")}</button>
+              <button className="btn primary" onClick={apply}>{t("Apply to all sites")}</button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

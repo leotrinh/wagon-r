@@ -139,7 +139,9 @@ async fn set_version(app: tauri::AppHandle, name: String, version: String) -> R<
 fn save_settings(app: State<App>, settings: Settings) -> R<()> {
     let mut cur = app.settings.lock().unwrap();
     let home = cur.home.clone();
-    *cur = Settings { home, ..settings };
+    // the domain suffix changes only through set_tld (it rewrites vhosts, hosts and certs)
+    let tld = cur.tld.clone();
+    *cur = Settings { home, tld, ..settings };
     cur.save().map_err(e)
 }
 
@@ -397,6 +399,39 @@ async fn mysql_import(app: tauri::AppHandle, src: mysqlimport::Source, dbs: Vec<
     let a = app.clone();
     tauri::async_runtime::spawn_blocking(move || mysqlimport::import(&s, &src, &dbs, replace, |m| { let _ = a.emit("import-step", m); }))
         .await.map_err(e)?.map_err(e)
+}
+
+#[derive(Serialize)]
+struct TldResult { tld: String, sites: usize, hosts: String, ssl: bool }
+
+/// Changes the local development domain (e.g. "wgt" → blog.wgt) for every site:
+/// regenerates vhosts (restarts Apache/Nginx if running), re-issues the HTTPS
+/// certificate, rewrites Wagon R's block in the hosts file and stops shares.
+#[tauri::command]
+async fn set_tld(app: tauri::AppHandle, tld: String) -> R<TldResult> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let tld = tld.trim().trim_start_matches('.').to_lowercase();
+        config::check_tld(&tld).map_err(e)?;
+        let st = app.state::<App>();
+        let s = { let mut cur = st.settings.lock().unwrap(); cur.tld = tld.clone(); cur.save().map_err(e)?; cur.clone() };
+        tunnel::stop_all();
+        let mut ssl_ok = false;
+        if s.ssl { ssl::issue(&s).map_err(e)?; ssl_ok = true; }
+        {
+            let mut m = st.manager.lock().unwrap();
+            for k in [Kind::Apache, Kind::Nginx] { if m.is_running(k) { m.restart(&s, k).map_err(e)?; } }
+        }
+        let sites = vhost::scan(&s);
+        let hosts = match vhost::apply_hosts(&s, &sites) {
+            Ok(true) => "updated".to_string(),
+            Ok(false) => "unchanged".to_string(),
+            Err(x) => format!("not updated: {x}"),
+        };
+        let _ = app.emit("services-changed", ());
+        Ok(TldResult { tld, sites: sites.len(), hosts, ssl: ssl_ok })
+    })
+    .await
+    .map_err(e)?
 }
 
 #[tauri::command]
@@ -671,7 +706,7 @@ pub fn run() {
             snapshot, service, start_all, stop_all, set_version, save_settings, port_check, reload_sites,
             sync_hosts, log_list, log_tail, log_clear, catalog, download, open_path, config_test,
             install_missing, missing, ssl_status, ssl_enable, ssl_disable, autostart_get, autostart_set,
-            import_inspect, import_run, create_site, list_dbs, open_db, move_legacy, set_home, open_url, mysql_sources, mysql_source_dbs, mysql_import, kill_pid, reset_reserved_ports, reveal_path, list_listeners, tunnel_status, tunnel_verify, site_share, site_unshare, php_exts, php_ext_set, php_ext_install, conf_get, conf_save
+            import_inspect, import_run, create_site, list_dbs, open_db, move_legacy, set_home, open_url, set_tld, mysql_sources, mysql_source_dbs, mysql_import, kill_pid, reset_reserved_ports, reveal_path, list_listeners, tunnel_status, tunnel_verify, site_share, site_unshare, php_exts, php_ext_set, php_ext_install, conf_get, conf_save
         ])
         .setup(move |app| {
             build_tray(app)?;

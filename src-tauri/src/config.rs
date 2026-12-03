@@ -80,7 +80,7 @@ impl Default for Settings {
             home: PathBuf::new(),
             www: None,
             extra_bin_roots: vec![],
-            tld: "test".into(),
+            tld: "wgt".into(),
             ports: Ports::default(),
             versions: Versions::default(),
             start_all: vec!["apache".into(), "php".into(), "mysql".into()],
@@ -175,6 +175,16 @@ pub fn resolve_home() -> (PathBuf, HomeSource) {
         if write_pointer(&d).is_ok() { return (d, HomeSource::Pointer); }
     }
     (std::env::temp_dir().join("wagonr-first-run"), HomeSource::Unset)
+}
+
+/// A local development suffix: letters/digits/dashes, 2-24 chars, not a public TLD
+/// that browsers force to HTTPS or that resolves on the internet.
+pub fn check_tld(t: &str) -> anyhow::Result<()> {
+    anyhow::ensure!((2..=24).contains(&t.len()) && t.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && !t.starts_with('-') && !t.ends_with('-'), "use 2-24 letters, digits or dashes, e.g. wgt or test");
+    const BLOCK: &[&str] = &["com", "net", "org", "io", "co", "vn", "info", "biz", "me", "dev", "app", "page", "new", "day", "foo", "zip", "mov", "local"];
+    anyhow::ensure!(!BLOCK.contains(&t), ".{t} is a public or reserved domain (browsers force HTTPS on .dev/.app; .local is mDNS): pick e.g. wgt, test or localhost");
+    Ok(())
 }
 
 pub fn default_home() -> PathBuf { resolve_home().0 }
@@ -280,5 +290,7 @@ mod home_tests {
         assert!(user_dir(Path::new(r"D:\WagonR")));
         assert!(!user_dir(Path::new(r"D:\src\wagon-r\src-tauri\target\release")));
         assert!(!user_dir(Path::new(r"C:\Program Files\WindowsApps\x")));
+        assert!(check_tld("wgt").is_ok() && check_tld("test").is_ok());
+        assert!(check_tld("dev").is_err() && check_tld("a").is_err() && check_tld("w.g").is_err());
     }
 }

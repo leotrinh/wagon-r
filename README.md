@@ -43,7 +43,7 @@ A free, open-source local web development stack for Windows — Apache, Nginx, P
 | ⚙️ **Config like Laragon** | Edit your own `php.ini` / Apache / Nginx / MySQL overrides (never overwritten) + php.ini quick settings |
 | ➕ **New site** | PHP, HTML, WordPress or Laravel in one step, optional database; open folder / open DB (Adminer) per site |
 | ☁️ **Cloudflare Tunnel** | Share any site on the internet: instant `trycloudflare.com` URL, or `<site>.<your-domain>` with your tunnel token |
-| 🌐 **Auto virtual hosts** | Every folder in `www/` becomes `<folder>.test` (serves `public/` for Laravel/Symfony); one-click `hosts` sync |
+| 🌐 **Auto virtual hosts** | Every folder in `www/` becomes `<folder>.wgt` (domain configurable in Settings → General) (serves `public/` for Laravel/Symfony); one-click `hosts` sync |
 | 🔒 **HTTPS** | mkcert certificates from Wagon R's own local CA |
 | 🔌 **Port conflicts** | Shows the program, PID and exe path holding a port; open its folder or end it (with confirmation); detects Windows-reserved port ranges. **Tools → Ports** lists every listening port |
 | 📜 **Log viewer** | Live tail of Apache, Nginx, PHP, MySQL logs |
@@ -63,7 +63,7 @@ Download `Wagon R_x.y.z_x64-setup.exe` from [Releases](https://github.com/leotri
 1. Open Wagon R → **Install stack**.
 2. Press **Start All**.
 3. Press **+ New site** in **Sites** (or create a folder in `<home>\www`, e.g. `blog`, then **Reload vhosts** and **Sync hosts**).
-4. Open `http://blog.test`. Optional: **Tools → Enable HTTPS** for `https://blog.test`.
+4. Open `http://blog.wgt`. Optional: **Tools → Enable HTTPS** for `https://blog.wgt`.
 
 MySQL: `127.0.0.1:3306`, user `root`, empty password (local only).
 

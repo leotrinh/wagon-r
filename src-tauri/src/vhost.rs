@@ -147,10 +147,10 @@ mod tests {
         std::fs::write(s.www().join("index.php"), "").unwrap();
         let sites = scan(&s);
         assert_eq!(sites.len(), 2);
-        assert_eq!(sites[0].domain, "blog.test");
+        assert_eq!(sites[0].domain, "blog.wgt");
         assert!(sites[0].root.ends_with("public"));
-        assert_eq!(sites[1].domain, "shop-api.test");
-        assert!(apache_sites(&sites, 80).contains("ServerName blog.test"));
+        assert_eq!(sites[1].domain, "shop-api.wgt");
+        assert!(apache_sites(&sites, 80).contains("ServerName blog.wgt"));
         assert!(nginx_sites(&sites, 8080, 9071).contains("fastcgi_pass 127.0.0.1:9071"));
     }
 
