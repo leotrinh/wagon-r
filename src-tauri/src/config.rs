@@ -1,0 +1,145 @@
+//! Settings and on-disk layout of a Wagon R home.
+//!
+//! Layout (default `%USERPROFILE%\WagonR`, override with `WAGONR_HOME`):
+//!   bin/<kind>/<version>/   binaries (downloaded or dropped in)
+//!   etc/<kind>/             generated configs (owned by Wagon R)
+//!   www/                    document root; every sub-folder becomes <name>.test
+//!   data/mysql-<x.y>/       MySQL data dirs, one per major.minor
+//!   logs/                   service logs
+//!   tmp/                    pid files, downloads
+
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Ports {
+    pub http: u16,
+    pub nginx: u16,
+    pub mysql: u16,
+    pub php_fcgi: u16,
+}
+
+impl Default for Ports {
+    fn default() -> Self {
+        Ports { http: 80, nginx: 8080, mysql: 3306, php_fcgi: 9071 }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Versions {
+    pub apache: Option<String>,
+    pub mysql: Option<String>,
+    pub php: Option<String>,
+    pub nginx: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Settings {
+    #[serde(skip)]
+    pub home: PathBuf,
+    /// Document root. Defaults to `<home>/www`.
+    pub www: Option<PathBuf>,
+    /// Extra read-only folders laid out as `<root>/<kind>/<version>` that are
+    /// scanned for binaries. Wagon R never writes inside them.
+    pub extra_bin_roots: Vec<PathBuf>,
+    pub tld: String,
+    pub ports: Ports,
+    pub versions: Versions,
+    /// Which services "Start All" launches.
+    pub start_all: Vec<String>,
+    pub theme: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            home: PathBuf::new(),
+            www: None,
+            extra_bin_roots: vec![],
+            tld: "test".into(),
+            ports: Ports::default(),
+            versions: Versions::default(),
+            start_all: vec!["apache".into(), "php".into(), "mysql".into()],
+            theme: "dark".into(),
+        }
+    }
+}
+
+pub fn default_home() -> PathBuf {
+    if let Ok(h) = std::env::var("WAGONR_HOME") {
+        return PathBuf::from(h);
+    }
+    dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join("WagonR")
+}
+
+impl Settings {
+    pub fn file(home: &Path) -> PathBuf {
+        home.join("wagon-r.json")
+    }
+
+    pub fn load(home: &Path) -> anyhow::Result<Settings> {
+        let f = Self::file(home);
+        let mut s: Settings = if f.exists() {
+            serde_json::from_str(&std::fs::read_to_string(&f)?)?
+        } else {
+            Settings::default()
+        };
+        s.home = home.to_path_buf();
+        s.ensure_layout()?;
+        Ok(s)
+    }
+
+    pub fn save(&self) -> anyhow::Result<()> {
+        self.ensure_layout()?;
+        std::fs::write(Self::file(&self.home), serde_json::to_string_pretty(self)?)?;
+        Ok(())
+    }
+
+    pub fn ensure_layout(&self) -> anyhow::Result<()> {
+        for d in ["bin", "etc", "data", "logs", "tmp"] {
+            std::fs::create_dir_all(self.home.join(d))?;
+        }
+        std::fs::create_dir_all(self.www())?;
+        Ok(())
+    }
+
+    pub fn www(&self) -> PathBuf {
+        self.www.clone().unwrap_or_else(|| self.home.join("www"))
+    }
+    pub fn bin(&self) -> PathBuf { self.home.join("bin") }
+    pub fn etc(&self) -> PathBuf { self.home.join("etc") }
+    pub fn logs(&self) -> PathBuf { self.home.join("logs") }
+    pub fn data(&self) -> PathBuf { self.home.join("data") }
+    pub fn tmp(&self) -> PathBuf { self.home.join("tmp") }
+}
+
+/// Forward-slash path for config files (Apache/Nginx/MySQL all accept it on Windows).
+pub fn fwd(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_and_layout() {
+        let t = tempfile::tempdir().unwrap();
+        let mut s = Settings::load(t.path()).unwrap();
+        assert!(t.path().join("www").is_dir());
+        s.ports.http = 8088;
+        s.versions.php = Some("php-8.3".into());
+        s.save().unwrap();
+        let s2 = Settings::load(t.path()).unwrap();
+        assert_eq!(s2.ports.http, 8088);
+        assert_eq!(s2.versions.php.as_deref(), Some("php-8.3"));
+    }
+
+    #[test]
+    fn fwd_slashes() {
+        assert_eq!(fwd(Path::new(r"C:\a\b")), "C:/a/b");
+    }
+}
