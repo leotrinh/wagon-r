@@ -55,7 +55,8 @@ export default function App() {
 
   useEffect(() => { refresh(); const t = setInterval(refresh, 2500); return () => clearInterval(t); }, [refresh]);
   useEffect(() => { const un = listen("services-changed", () => refresh()); return () => { un.then((f) => f()); }; }, [refresh]);
-  useEffect(() => { document.documentElement.dataset.theme = snap?.settings.theme ?? "dark"; }, [snap?.settings.theme]);
+  useEffect(() => { document.documentElement.dataset.theme = snap?.settings.theme ?? "dark"; if (snap) { try { localStorage.setItem("wagonr-theme", snap.settings.theme); } catch {} document.documentElement.classList.toggle("light", snap.settings.theme === "light"); } }, [snap?.settings.theme]);
+  useEffect(() => { if (!snap) return; const el = document.getElementById("splash"); if (!el) return; el.classList.add("out"); const h = setTimeout(() => el.remove(), 400); return () => clearTimeout(h); }, [!!snap]);
   if (snap) setLang((snap.settings.lang as Lang) ?? "en");
   const quick = (patch: Partial<Settings>) => {
     if (!snap) return;
@@ -809,7 +810,38 @@ function PhpVersion({ snap, busy, run }: { snap: Snapshot; busy: Record<string, 
             disabled={busy.phpver} onClick={() => i.version !== cur && pick(i.version)}>{pretty(i.version)}</button>
         ))}
       </div>
-      <span className="muted" style={{ fontSize: 12 }}>{t("Switching restarts PHP; each version keeps its own extensions.")}</span>
+      <PhpMore snap={snap} busy={busy} run={run} />
+      <span className="muted" style={{ fontSize: 12, flexBasis: "100%" }}>{t("Switching restarts PHP; each version keeps its own extensions.")}</span>
+    </div>
+  );
+}
+
+function PhpMore({ snap, busy, run }: { snap: Snapshot; busy: Record<string, boolean>; run: Run }) {
+  const [cat, setCat] = useState<Entry[]>([]);
+  const [pct, setPct] = useState<Record<string, number>>({});
+  useEffect(() => { invoke<Entry[]>("catalog").then(setCat); }, []);
+  useEffect(() => {
+    const un = listen<{ version: string; done: number; total: number }>("download-progress", (e) => {
+      const { version, done, total } = e.payload;
+      setPct((p) => ({ ...p, [version]: total ? done / total : 0 }));
+    });
+    return () => { un.then((f) => f()); };
+  }, []);
+  const have = new Set(snap.installs.filter((i) => i.kind === "php").map((i) => i.version));
+  const more = cat.filter((e) => e.kind === "php" && !have.has(e.version));
+  if (!more.length) return null;
+  const pretty = (v: string) => v.replace(/^php-/, "").replace(/-x64$/, "").replace("-nts", " NTS");
+  return (
+    <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+      {more.map((e) => {
+        const k = "dl-" + e.version;
+        return (
+          <button key={e.version} className="btn sm" disabled={busy[k]} title={t("Download and add this PHP version")}
+            onClick={() => run(k, () => invoke("download", { entry: e }), `PHP ${pretty(e.version)} ${t("installed")}`)}>
+            {busy[k] ? `${Math.round((pct[e.version] ?? 0) * 100)}%` : `+ PHP ${pretty(e.version)}`}
+          </button>
+        );
+      })}
     </div>
   );
 }
