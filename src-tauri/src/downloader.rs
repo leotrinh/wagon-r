@@ -54,6 +54,26 @@ pub fn extract(zip_path: &Path, dest: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub fn client() -> anyhow::Result<reqwest::blocking::Client> {
+    Ok(reqwest::blocking::Client::builder()
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) WagonR/0.1")
+        .timeout(None)
+        .build()?)
+}
+
+/// First (recommended) catalog entry of every kind that has no install yet.
+pub fn missing_defaults(s: &Settings) -> Vec<Entry> {
+    let have = crate::discovery::scan(s);
+    let mut out: Vec<Entry> = vec![];
+    for e in catalog() {
+        let installed = have.iter().any(|i| i.kind.id() == e.kind);
+        if !installed && !out.iter().any(|o| o.kind == e.kind) {
+            out.push(e);
+        }
+    }
+    out
+}
+
 /// Blocking download + extract. `progress(done, total)` is called as bytes arrive.
 pub fn install(s: &Settings, e: &Entry, progress: impl Fn(u64, u64)) -> anyhow::Result<PathBuf> {
     anyhow::ensure!(crate::discovery::Kind::parse(&e.kind).is_some(), "unknown kind {}", e.kind);
@@ -61,10 +81,7 @@ pub fn install(s: &Settings, e: &Entry, progress: impl Fn(u64, u64)) -> anyhow::
     let dest = s.bin().join(&e.kind).join(&e.version);
     anyhow::ensure!(!dest.exists(), "{} already exists", dest.display());
     let tmp = s.tmp().join(format!("{}-{}.zip", e.kind, e.version));
-    let client = reqwest::blocking::Client::builder()
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) WagonR/0.1")
-        .timeout(None)
-        .build()?;
+    let client = client()?;
     let mut resp = client.get(&e.url).send()?.error_for_status().with_context(|| format!("GET {}", e.url))?;
     let total = resp.content_length().unwrap_or(0);
     let mut file = std::fs::File::create(&tmp)?;

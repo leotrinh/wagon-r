@@ -1,17 +1,22 @@
-//! Wagon R — Local stack, zero drag. MIT © Leo.
+//! Wagon R - Local stack, zero drag. MIT (c) Leo.
 
+pub mod autostart;
 pub mod config;
+pub mod dbimport;
 pub mod discovery;
 pub mod downloader;
 pub mod logs;
 pub mod ports;
 pub mod services;
+pub mod ssl;
 pub mod vhost;
 
 use config::Settings;
 use discovery::Kind;
 use serde::Serialize;
 use std::sync::Mutex;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager as _, State};
 
 pub struct App {
@@ -79,9 +84,7 @@ async fn start_all(app: tauri::AppHandle) -> R<Vec<String>> {
         let s = st.settings.lock().unwrap().clone();
         let mut m = st.manager.lock().unwrap();
         // PHP first so the web server can reach FastCGI immediately.
-        let mut order: Vec<Kind> = s.start_all.iter().filter_map(|n| Kind::parse(n)).collect();
-        order.sort_by_key(|k| match k { Kind::Php => 0, Kind::Mysql => 1, _ => 2 });
-        order.into_iter().filter_map(|k| m.start(&s, k).err().map(|x| format!("{}: {x:#}", k.id()))).collect()
+        start_all_inner(&s, &mut m)
     })
     .await
     .map_err(e)
@@ -105,7 +108,7 @@ async fn set_version(app: tauri::AppHandle, name: String, version: String) -> R<
         let st = app.state::<App>();
         let s = {
             let mut s = st.settings.lock().unwrap();
-            let slot = match k { Kind::Apache => &mut s.versions.apache, Kind::Mysql => &mut s.versions.mysql, Kind::Php => &mut s.versions.php, Kind::Nginx => &mut s.versions.nginx };
+            let slot = match k { Kind::Apache => &mut s.versions.apache, Kind::Mysql => &mut s.versions.mysql, Kind::Php => &mut s.versions.php, Kind::Nginx => &mut s.versions.nginx, Kind::Redis => &mut s.versions.redis, Kind::Mailpit => &mut s.versions.mailpit };
             *slot = Some(version);
             s.save().map_err(e)?;
             s.clone()
@@ -213,20 +216,196 @@ fn config_test(app: State<App>, name: String) -> R<String> {
     services::config_test(&s, kind(&name)?).map_err(e)
 }
 
+/// Downloads the recommended build of every service that is not installed yet.
+#[tauri::command]
+async fn install_missing(app: tauri::AppHandle) -> R<Vec<String>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let s = app.state::<App>().settings.lock().unwrap().clone();
+        let mut done = vec![];
+        for entry in downloader::missing_defaults(&s) {
+            let v = entry.version.clone();
+            let a2 = app.clone();
+            let _ = app.emit("install-step", &v);
+            downloader::install(&s, &entry, move |d, t| {
+                if d % (1 << 20) < 262_144 || d == t {
+                    let _ = a2.emit("download-progress", Progress { version: v.clone(), done: d, total: t });
+                }
+            })
+            .map_err(|x| format!("{}: {x:#}", entry.version))?;
+            done.push(entry.version);
+        }
+        Ok(done)
+    })
+    .await
+    .map_err(e)?
+}
+
+#[tauri::command]
+fn missing(app: State<App>) -> Vec<downloader::Entry> {
+    downloader::missing_defaults(&app.settings.lock().unwrap())
+}
+
+#[tauri::command]
+fn ssl_status(app: State<App>) -> ssl::SslStatus {
+    ssl::status(&app.settings.lock().unwrap())
+}
+
+/// Downloads mkcert, trusts Wagon R's CA, issues a cert, turns SSL on and restarts web servers.
+#[tauri::command]
+async fn ssl_enable(app: tauri::AppHandle, trust: bool) -> R<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<App>();
+        let s = st.settings.lock().unwrap().clone();
+        ssl::download_mkcert(&s).map_err(e)?;
+        if trust { ssl::trust(&s).map_err(e)?; }
+        ssl::issue(&s).map_err(e)?;
+        let s = { let mut cur = st.settings.lock().unwrap(); cur.ssl = true; cur.save().map_err(e)?; cur.clone() };
+        let mut m = st.manager.lock().unwrap();
+        for k in [Kind::Apache, Kind::Nginx] { if m.is_running(k) { m.restart(&s, k).map_err(e)?; } }
+        Ok(())
+    })
+    .await
+    .map_err(e)?
+}
+
+#[tauri::command]
+async fn ssl_disable(app: tauri::AppHandle) -> R<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<App>();
+        let s = { let mut cur = st.settings.lock().unwrap(); cur.ssl = false; cur.save().map_err(e)?; cur.clone() };
+        let mut m = st.manager.lock().unwrap();
+        for k in [Kind::Apache, Kind::Nginx] { if m.is_running(k) { m.restart(&s, k).map_err(e)?; } }
+        Ok(())
+    })
+    .await
+    .map_err(e)?
+}
+
+#[tauri::command]
+fn autostart_get() -> bool {
+    autostart::enabled()
+}
+
+#[tauri::command]
+fn autostart_set(on: bool) -> R<()> {
+    autostart::set(on).map_err(e)
+}
+
+#[tauri::command]
+fn import_inspect(app: State<App>, path: String) -> R<dbimport::Plan> {
+    dbimport::inspect(&app.settings.lock().unwrap(), std::path::Path::new(&path)).map_err(e)
+}
+
+#[tauri::command]
+async fn import_run(app: tauri::AppHandle, path: String) -> R<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<App>();
+        let s = st.settings.lock().unwrap().clone();
+        let mut m = st.manager.lock().unwrap();
+        let was = m.is_running(Kind::Mysql);
+        if was { m.stop(&s, Kind::Mysql).map_err(e)?; }
+        let a2 = app.clone();
+        let r = dbimport::import(&s, std::path::Path::new(&path), &move |d| {
+            if d % (16 << 20) < (1 << 20) { let _ = a2.emit("import-progress", d); }
+        });
+        if was || r.is_ok() { m.start(&s, Kind::Mysql).map_err(|x| format!("copied, but MySQL did not start: {x:#} (see mysql_error.log)"))?; }
+        r.map(|p| p.display().to_string()).map_err(e)
+    })
+    .await
+    .map_err(e)?
+}
+
+fn show_main(app: &tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+
+fn quit(app: &tauri::AppHandle) {
+    let st = app.state::<App>();
+    let s = st.settings.lock().unwrap().clone();
+    st.manager.lock().unwrap().stop_all(&s);
+    app.exit(0);
+}
+
+fn build_tray(app: &tauri::App) -> tauri::Result<()> {
+    let show = MenuItem::with_id(app, "show", "Open Wagon R", true, None::<&str>)?;
+    let start = MenuItem::with_id(app, "start_all", "Start All", true, None::<&str>)?;
+    let stop = MenuItem::with_id(app, "stop_all", "Stop All", true, None::<&str>)?;
+    let www = MenuItem::with_id(app, "www", "Open www folder", true, None::<&str>)?;
+    let quit_i = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    let sep = PredefinedMenuItem::separator(app)?;
+    let menu = Menu::with_items(app, &[&show, &start, &stop, &sep, &www, &PredefinedMenuItem::separator(app)?, &quit_i])?;
+    let mut b = TrayIconBuilder::with_id("main").tooltip("Wagon R - Local stack, zero drag").menu(&menu).show_menu_on_left_click(false);
+    if let Some(icon) = app.default_window_icon() { b = b.icon(icon.clone()); }
+    b.on_menu_event(|app, ev| match ev.id().as_ref() {
+        "show" => show_main(app),
+        "start_all" | "stop_all" => {
+            let app = app.clone();
+            let id = ev.id().as_ref().to_string();
+            std::thread::spawn(move || {
+                let st = app.state::<App>();
+                let s = st.settings.lock().unwrap().clone();
+                let mut m = st.manager.lock().unwrap();
+                if id == "stop_all" { m.stop_all(&s); } else { start_all_inner(&s, &mut m); }
+                let _ = app.emit("services-changed", ());
+            });
+        }
+        "www" => { let s = app.state::<App>().settings.lock().unwrap().www(); let _ = std::process::Command::new("explorer").arg(s).spawn(); }
+        "quit" => quit(app),
+        _ => {}
+    })
+    .on_tray_icon_event(|tray, ev| {
+        if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = ev {
+            show_main(tray.app_handle());
+        }
+    })
+    .build(app)?;
+    Ok(())
+}
+
+fn start_all_inner(s: &Settings, m: &mut services::Manager) -> Vec<String> {
+    let mut order: Vec<Kind> = s.start_all.iter().filter_map(|n| Kind::parse(n)).collect();
+    order.sort_by_key(|k| match k { Kind::Php => 0, Kind::Mysql | Kind::Redis | Kind::Mailpit => 1, _ => 2 });
+    order.into_iter().filter_map(|k| m.start(s, k).err().map(|x| format!("{}: {x:#}", k.id()))).collect()
+}
+
 pub fn run() {
     let settings = Settings::load(&config::default_home()).expect("cannot create Wagon R home");
+    let minimized = std::env::args().any(|a| a == "--minimized");
     tauri::Builder::default()
         .manage(App { settings: Mutex::new(settings), manager: Mutex::new(services::Manager::default()) })
         .invoke_handler(tauri::generate_handler![
             snapshot, service, start_all, stop_all, set_version, save_settings, port_check, reload_sites,
-            sync_hosts, log_list, log_tail, log_clear, catalog, download, open_path, config_test
+            sync_hosts, log_list, log_tail, log_clear, catalog, download, open_path, config_test,
+            install_missing, missing, ssl_status, ssl_enable, ssl_disable, autostart_get, autostart_set,
+            import_inspect, import_run
         ])
-        .on_window_event(|w, ev| {
-            if let tauri::WindowEvent::Destroyed = ev {
-                let st = w.state::<App>();
-                let s = st.settings.lock().unwrap().clone();
-                st.manager.lock().unwrap().stop_all(&s);
+        .setup(move |app| {
+            build_tray(app)?;
+            if minimized {
+                if let Some(w) = app.get_webview_window("main") { let _ = w.hide(); }
             }
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                let st = handle.state::<App>();
+                let s = st.settings.lock().unwrap().clone();
+                if s.start_all_on_launch {
+                    let mut m = st.manager.lock().unwrap();
+                    let _ = start_all_inner(&s, &mut m);
+                    let _ = handle.emit("services-changed", ());
+                }
+            });
+            Ok(())
+        })
+        .on_window_event(|w, ev| match ev {
+            tauri::WindowEvent::CloseRequested { api, .. } => {
+                let close_to_tray = w.state::<App>().settings.lock().unwrap().close_to_tray;
+                if close_to_tray { api.prevent_close(); let _ = w.hide(); } else { quit(w.app_handle()); }
+            }
+            _ => {}
         })
         .run(tauri::generate_context!())
         .expect("error while running Wagon R");

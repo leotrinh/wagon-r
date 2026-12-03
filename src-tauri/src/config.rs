@@ -18,11 +18,16 @@ pub struct Ports {
     pub nginx: u16,
     pub mysql: u16,
     pub php_fcgi: u16,
+    pub https: u16,
+    pub nginx_https: u16,
+    pub redis: u16,
+    pub mailpit_smtp: u16,
+    pub mailpit_ui: u16,
 }
 
 impl Default for Ports {
     fn default() -> Self {
-        Ports { http: 80, nginx: 8080, mysql: 3306, php_fcgi: 9071 }
+        Ports { http: 80, nginx: 8080, mysql: 3306, php_fcgi: 9071, https: 443, nginx_https: 8443, redis: 6379, mailpit_smtp: 1025, mailpit_ui: 8025 }
     }
 }
 
@@ -33,6 +38,8 @@ pub struct Versions {
     pub mysql: Option<String>,
     pub php: Option<String>,
     pub nginx: Option<String>,
+    pub redis: Option<String>,
+    pub mailpit: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -51,6 +58,12 @@ pub struct Settings {
     /// Which services "Start All" launches.
     pub start_all: Vec<String>,
     pub theme: String,
+    /// Serve sites over HTTPS with a mkcert certificate.
+    pub ssl: bool,
+    /// Run Start All when the app launches.
+    pub start_all_on_launch: bool,
+    /// Close button hides to tray instead of quitting.
+    pub close_to_tray: bool,
 }
 
 impl Default for Settings {
@@ -64,6 +77,9 @@ impl Default for Settings {
             versions: Versions::default(),
             start_all: vec!["apache".into(), "php".into(), "mysql".into()],
             theme: "dark".into(),
+            ssl: false,
+            start_all_on_launch: false,
+            close_to_tray: true,
         }
     }
 }

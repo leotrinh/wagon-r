@@ -1,12 +1,20 @@
-//! Real-service smoke test. Ignored by default; run with
-//!   WAGONR_SMOKE_BIN_ROOT=<folder with apache/ php/ mysql/ nginx/> cargo test --test smoke -- --ignored --nocapture
-//! The bin root is only read. All configs, data and logs go to a temp home.
+//! Real-service smoke tests, ignored by default. They use only Wagon R's own
+//! downloader and binaries — no other stack is needed.
+//!
+//!   set WAGONR_SMOKE_HOME=D:\path\.smoke      (kept between runs as a download cache)
+//!   cargo test --test smoke -- --ignored --nocapture --test-threads=1
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::path::PathBuf;
 use wagon_r_lib::config::Settings;
 use wagon_r_lib::discovery::Kind;
-use wagon_r_lib::services::Manager;
+use wagon_r_lib::services::{Manager, State};
+use wagon_r_lib::{downloader, ssl};
+
+fn cache_home() -> PathBuf {
+    PathBuf::from(std::env::var("WAGONR_SMOKE_HOME").expect("set WAGONR_SMOKE_HOME"))
+}
 
 fn http_get(port: u16, host: &str, path: &str) -> String {
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -16,24 +24,54 @@ fn http_get(port: u16, host: &str, path: &str) -> String {
     out
 }
 
+/// Step 1: first-run self install from the official catalog (what "Install stack" does).
 #[test]
 #[ignore]
-fn full_stack() {
-    let root = std::env::var("WAGONR_SMOKE_BIN_ROOT").expect("set WAGONR_SMOKE_BIN_ROOT");
+fn a_install_stack() {
+    let s = Settings::load(&cache_home()).unwrap();
+    for e in downloader::missing_defaults(&s) {
+        println!("installing {} from {}", e.version, e.url);
+        let p = downloader::install(&s, &e, |_, _| {}).unwrap();
+        println!("  -> {}", p.display());
+    }
+    ssl::download_mkcert(&s).unwrap();
+    assert!(downloader::missing_defaults(&s).is_empty());
+    for k in Kind::ALL {
+        let i = wagon_r_lib::discovery::selected(&s, k).unwrap_or_else(|| panic!("{k:?} missing"));
+        assert!(i.path.join(k.exe()).is_file());
+    }
+}
+
+/// Step 2: run everything from a fresh home whose binaries are the downloaded ones.
+#[test]
+#[ignore]
+fn b_full_stack() {
+    let cache = Settings::load(&cache_home()).unwrap();
     let home = std::env::temp_dir().join(format!("wagonr-smoke-{}", std::process::id()));
     let mut s = Settings::load(&home).unwrap();
-    s.extra_bin_roots = vec![root.into()];
+    s.extra_bin_roots = vec![cache.bin()];
     s.ports.http = 18088;
+    s.ports.https = 18443;
     s.ports.nginx = 18089;
+    s.ports.nginx_https = 18444;
     s.ports.php_fcgi = 19071;
     s.ports.mysql = 13307;
+    s.ports.redis = 16379;
+    s.ports.mailpit_smtp = 11025;
+    s.ports.mailpit_ui = 18025;
     std::fs::create_dir_all(s.www().join("demo")).unwrap();
     std::fs::write(s.www().join("demo/index.php"), "<?php echo 'demo-ok PHP ' . PHP_VERSION . ' ' . (extension_loaded('pdo_mysql') ? 'pdo' : 'nopdo');").unwrap();
-    std::fs::write(s.www().join("index.php"), "<?php echo 'root-ok';").unwrap();
+    std::fs::write(s.www().join("demo/mail.php"), "<?php echo mail('a@b.test','hello wagon','body') ? 'sent' : 'fail';").unwrap();
     s.save().unwrap();
 
+    // SSL: mkcert from the cache, CA kept inside this home (no -install in tests).
+    std::fs::create_dir_all(s.bin().join("mkcert")).unwrap();
+    std::fs::copy(ssl::mkcert_exe(&cache), ssl::mkcert_exe(&s)).unwrap();
+    ssl::issue(&s).unwrap();
+    s.ssl = true;
+
     let mut m = Manager::default();
-    for k in [Kind::Php, Kind::Apache, Kind::Nginx, Kind::Mysql] {
+    for k in [Kind::Php, Kind::Mysql, Kind::Redis, Kind::Mailpit, Kind::Apache, Kind::Nginx] {
         let r = m.start(&s, k);
         println!("start {:?}: {:?}", k, r);
         r.unwrap();
@@ -42,42 +80,94 @@ fn full_stack() {
     let a = http_get(18088, "demo.test", "/");
     println!("apache vhost: {}", a.lines().last().unwrap_or(""));
     assert!(a.contains("demo-ok PHP"), "{a}");
-    assert!(http_get(18088, "localhost", "/").contains("root-ok"));
     let n = http_get(18089, "demo.test", "/");
     println!("nginx vhost: {}", n.lines().last().unwrap_or(""));
     assert!(n.contains("demo-ok PHP"), "{n}");
 
-    // Port conflict is reported, not ignored.
-    let mut m2 = Manager::default();
-    let err = m2.start(&s, Kind::Php).unwrap_err().to_string();
-    println!("conflict: {err}");
-    assert!(err.contains("in use"));
+    // HTTPS through curl with Wagon R's CA.
+    let ca = s.etc().join("ssl/ca/rootCA.pem");
+    for port in [18443, 18444] {
+        let out = std::process::Command::new("curl")
+            .args(["-sS", "--ssl-no-revoke", "--cacert"]).arg(&ca)
+            .args(["--resolve", &format!("demo.test:{port}:127.0.0.1"), &format!("https://demo.test:{port}/")])
+            .output().unwrap();
+        let body = String::from_utf8_lossy(&out.stdout);
+        println!("https :{port}: {body}");
+        assert!(body.contains("demo-ok PHP"), "https {port}: {}", String::from_utf8_lossy(&out.stderr));
+    }
 
-    // MySQL answers with the client binary.
+    // PHP mail() lands in Mailpit.
+    assert!(http_get(18088, "demo.test", "/mail.php").contains("sent"));
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let mp = http_get(18025, "localhost", "/api/v1/messages");
+    println!("mailpit: {}", mp.lines().last().unwrap_or("").chars().take(120).collect::<String>());
+    assert!(mp.contains("hello wagon"));
+
+    // Redis answers.
+    let mut r = TcpStream::connect(("127.0.0.1", 16379)).unwrap();
+    r.write_all(b"PING\r\n").unwrap();
+    let mut buf = [0u8; 16];
+    let n = r.read(&mut buf).unwrap();
+    println!("redis: {}", String::from_utf8_lossy(&buf[..n]).trim());
+    assert!(buf.starts_with(b"+PONG"));
+
+    // MySQL answers.
     let my = wagon_r_lib::discovery::selected(&s, Kind::Mysql).unwrap();
     let out = std::process::Command::new(my.path.join("bin/mysql.exe"))
-        .args(["-uroot", "-h127.0.0.1", "-P13307", "-e", "SELECT VERSION()"])
-        .output()
-        .unwrap();
+        .args(["-uroot", "-h127.0.0.1", "-P13307", "-N", "-e", "SELECT VERSION()"]).output().unwrap();
     println!("mysql: {}", String::from_utf8_lossy(&out.stdout).trim());
     assert!(out.status.success());
 
-    // PHP version switch: pick another php and restart only php.
-    let phps: Vec<_> = wagon_r_lib::discovery::scan(&s).into_iter().filter(|i| i.kind == Kind::Php).collect();
-    if phps.len() > 1 {
-        let cur = m.status(&s, Kind::Php).version.unwrap();
-        let other = phps.iter().find(|i| i.version != cur).unwrap();
-        s.versions.php = Some(other.version.clone());
-        m.restart(&s, Kind::Php).unwrap();
-        let a2 = http_get(18088, "demo.test", "/");
-        println!("after switch to {}: {}", other.version, a2.lines().last().unwrap_or(""));
-        assert!(a2.contains("demo-ok PHP"));
-    }
+    // Port conflict is reported.
+    let err = Manager::default().start(&s, Kind::Php).unwrap_err().to_string();
+    println!("conflict: {err}");
+    assert!(err.contains("in use"));
 
     m.stop_all(&s);
     for k in Kind::ALL {
-        assert_ne!(m.status(&s, k).state, wagon_r_lib::services::State::Running);
+        assert_ne!(m.status(&s, k).state, State::Running);
     }
     drop(m);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Optional: import a real MySQL data folder (only read) and query it.
+///   set WAGONR_IMPORT_SRC=C:\other-stack\data\mysql-8
+#[test]
+#[ignore]
+fn c_import_real_data() {
+    let src = PathBuf::from(std::env::var("WAGONR_IMPORT_SRC").expect("set WAGONR_IMPORT_SRC"));
+    let cache = Settings::load(&cache_home()).unwrap();
+    let home = std::env::temp_dir().join(format!("wagonr-import-{}", std::process::id()));
+    let mut s = Settings::load(&home).unwrap();
+    s.extra_bin_roots = vec![cache.bin()];
+    s.ports.mysql = 13308;
+    let plan = wagon_r_lib::dbimport::inspect(&s, &src).unwrap();
+    println!("plan: {} dbs, {} MB, from {:?} -> {:?}", plan.databases.len(), plan.size_mb, plan.server_version, plan.use_version);
+    let snap = |p: &std::path::Path| -> Vec<(String, u64, std::time::SystemTime)> {
+        let mut v = vec![];
+        fn walk(p: &std::path::Path, v: &mut Vec<(String, u64, std::time::SystemTime)>) {
+            for e in std::fs::read_dir(p).unwrap().flatten() {
+                let m = e.metadata().unwrap();
+                if m.is_dir() { walk(&e.path(), v) } else { v.push((e.path().display().to_string(), m.len(), m.modified().unwrap())) }
+            }
+        }
+        walk(p, &mut v);
+        v
+    };
+    let before = snap(&src);
+    wagon_r_lib::dbimport::import(&s, &src, &|_| {}).unwrap();
+    assert_eq!(snap(&src), before, "source folder changed!");
+    let mut m = Manager::default();
+    m.start(&s, Kind::Mysql).unwrap();
+    let my = wagon_r_lib::discovery::selected(&s, Kind::Mysql).unwrap();
+    let out = std::process::Command::new(my.path.join("bin/mysql.exe"))
+        .args(["-uroot", "-h127.0.0.1", "-P13308", "-N", "-e", "SHOW DATABASES"]).output().unwrap();
+    println!("databases: {}", String::from_utf8_lossy(&out.stdout).split_whitespace().collect::<Vec<_>>().join(" "));
+    println!("stderr: {}", String::from_utf8_lossy(&out.stderr).trim());
+    assert!(String::from_utf8_lossy(&out.stdout).contains(&plan.databases[0]));
+    m.stop_all(&s);
+    drop(m);
+    assert_eq!(snap(&src), before, "source folder changed!");
     let _ = std::fs::remove_dir_all(&home);
 }

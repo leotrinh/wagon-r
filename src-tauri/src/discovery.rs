@@ -11,10 +11,12 @@ pub enum Kind {
     Mysql,
     Php,
     Nginx,
+    Redis,
+    Mailpit,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 4] = [Kind::Apache, Kind::Nginx, Kind::Php, Kind::Mysql];
+    pub const ALL: [Kind; 6] = [Kind::Apache, Kind::Nginx, Kind::Php, Kind::Mysql, Kind::Redis, Kind::Mailpit];
 
     pub fn id(self) -> &'static str {
         match self {
@@ -22,6 +24,8 @@ impl Kind {
             Kind::Mysql => "mysql",
             Kind::Php => "php",
             Kind::Nginx => "nginx",
+            Kind::Redis => "redis",
+            Kind::Mailpit => "mailpit",
         }
     }
 
@@ -36,6 +40,8 @@ impl Kind {
             Kind::Mysql => "bin/mysqld.exe",
             Kind::Php => "php-cgi.exe",
             Kind::Nginx => "nginx.exe",
+            Kind::Redis => "redis-server.exe",
+            Kind::Mailpit => "mailpit.exe",
         }
     }
 }
@@ -95,6 +101,8 @@ pub fn selected(s: &Settings, kind: Kind) -> Option<Install> {
         Kind::Mysql => &s.versions.mysql,
         Kind::Php => &s.versions.php,
         Kind::Nginx => &s.versions.nginx,
+        Kind::Redis => &s.versions.redis,
+        Kind::Mailpit => &s.versions.mailpit,
     };
     if let Some(w) = want {
         if let Some(i) = all.iter().find(|i| &i.version == w) {
