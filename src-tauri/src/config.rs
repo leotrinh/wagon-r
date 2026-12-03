@@ -70,6 +70,8 @@ pub struct Settings {
     pub php_ini: std::collections::BTreeMap<String, String>,
     /// Enabled PHP extensions (file stem without php_), None = Wagon R defaults.
     pub php_ext: Option<Vec<String>>,
+    /// Cloudflare Tunnel (share sites on the internet).
+    pub tunnel: crate::tunnel::TunnelSettings,
 }
 
 impl Default for Settings {
@@ -89,6 +91,7 @@ impl Default for Settings {
             close_to_tray: true,
             php_ini: default_php_ini(),
             php_ext: None,
+            tunnel: Default::default(),
         }
     }
 }

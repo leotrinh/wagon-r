@@ -289,3 +289,36 @@ fn g_port_owner_and_kill() {
     assert!(ports::is_free(18997));
     assert!(ports::kill(4).is_err());
 }
+
+/// Quick Cloudflare tunnel: a local origin becomes reachable on trycloudflare.com,
+/// with the site's Host header passed through.
+#[test]
+#[ignore]
+fn h_quick_tunnel() {
+    use wagon_r_lib::tunnel;
+    let cache = Settings::load(&cache_home()).unwrap();
+    let home = std::env::temp_dir().join(format!("wagonr-tun-{}", std::process::id()));
+    let mut s = Settings::load(&home).unwrap();
+    s.ensure_layout().unwrap();
+    s.ports.http = 18080;
+    let php = std::fs::read_dir(cache.bin().join("php")).unwrap().next().unwrap().unwrap().path().join("php.exe");
+    let doc = home.join("doc");
+    std::fs::create_dir_all(&doc).unwrap();
+    std::fs::write(doc.join("index.php"), "<?php echo 'wagon-tunnel-ok host=' . $_SERVER['HTTP_HOST'];").unwrap();
+    let mut srv = std::process::Command::new(php).args(["-S", "127.0.0.1:18080", "-t"]).arg(&doc).spawn().unwrap();
+    let sh = tunnel::share(&s, "demo", "demo.test").unwrap();
+    println!("url: {}", sh.url);
+    let c = wagon_r_lib::downloader::client().unwrap();
+    let mut body = String::new();
+    for _ in 0..20 {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        if let Ok(r) = c.get(&sh.url).send() { body = r.text().unwrap_or_default(); if body.contains("wagon-tunnel-ok") { break; } }
+    }
+    println!("body: {}", body.chars().take(120).collect::<String>());
+    assert!(tunnel::status(&s).shares.iter().any(|x| x.site == "demo"));
+    tunnel::unshare(&s, "demo");
+    assert!(tunnel::status(&s).shares.is_empty());
+    let _ = srv.kill();
+    assert!(body.contains("wagon-tunnel-ok host=demo.test"), "{body}");
+    let _ = std::fs::remove_dir_all(&home);
+}

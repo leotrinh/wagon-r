@@ -162,3 +162,15 @@ input[type=search] { background: var(--bg); border: 1px solid var(--border); bor
 .ptable tr:last-child td { border-bottom: 0; }
 .ptable tr:hover td { background: color-mix(in srgb, var(--accent) 5%, transparent); }
 .btn.danger:hover { background: color-mix(in srgb, var(--err) 12%, transparent); border-color: var(--err); }
+.btn.stopall:not(:disabled) { background: var(--err); border-color: var(--err); color: #fff; font-weight: 600; }
+.btn.stopall:not(:disabled):hover { filter: brightness(1.08); }
+
+.nav.back { margin-bottom: 6px; color: var(--muted); }
+.nav.back:hover { color: var(--text); }
+.side-title { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); padding: 10px 10px 6px; font-weight: 600; }
+.share-on { display: inline-flex; align-items: center; gap: 2px; margin-right: 4px; padding: 2px 2px 2px 10px; border-radius: 99px; border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border)); background: color-mix(in srgb, var(--accent) 8%, transparent); vertical-align: middle; }
+.share-on a { font-size: 12px; color: var(--accent); max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.share-on .icon-btn { width: 26px; height: 26px; margin: 0; }
+.icon-btn.on { color: var(--accent); }
+.spin { width: 14px; height: 14px; border-radius: 50%; border: 2px solid var(--border); border-top-color: var(--accent); animation: spin .8s linear infinite; display: inline-block; }
+@keyframes spin { to { transform: rotate(360deg); } }

@@ -74,6 +74,13 @@ export default function App() {
   };
 
   const anyBusy = Object.values(busy).some(Boolean);
+  if (tab === "settings" && snap) return (
+    <>
+      <SettingsPage snap={snap} run={run} busy={busy} onBack={() => setTab("services")} onAbout={() => setAbout(true)} />
+      {about && <About onClose={() => setAbout(false)} />}
+      {toast && <div className={`toast ${toast.ok ? "ok" : ""}`} role="status" onClick={() => setToast(null)}>{toast.text}</div>}
+    </>
+  );
   return (
     <div className="shell">
       <aside className="side">
@@ -81,7 +88,7 @@ export default function App() {
           <img src="/logo.png" alt="" />
           <div><div className="name">{t("Wagon R")}</div><div className="tag">{t("Local stack, zero drag")}</div></div>
         </div>
-        {(Object.keys(ICONS) as Tab[]).map((k) => (
+        {(Object.keys(ICONS) as Tab[]).filter((k) => k !== "settings").map((k) => (
           <button key={k} className={`nav ${tab === k ? "active" : ""}`} onClick={() => setTab(k)} aria-current={tab === k}>
             <Icon d={ICONS[k]} /><span className="label">{t(k[0].toUpperCase() + k.slice(1))}</span>
           </button>
@@ -93,6 +100,9 @@ export default function App() {
             <button className="btn sm mono" title={t("Language")} aria-label={t("Language")}
               onClick={() => quick({ lang: snap.settings.lang === "vi" ? "en" : "vi" })}>{snap.settings.lang === "vi" ? "VI" : "EN"}</button>
           </div>}
+          <button className="nav" style={{ width: "100%", padding: "6px 8px" }} onClick={() => setTab("settings")}>
+            <Icon d={ICONS.settings} /><span className="label">{t("Settings")}</span>
+          </button>
           <button className="nav" style={{ width: "100%", padding: "6px 8px" }} onClick={() => setAbout(true)}>
             <Icon d="M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 11v6M12 7.5v0" /><span className="label">{t("About")}</span>
           </button>
@@ -108,7 +118,6 @@ export default function App() {
             {tab === "config" && <Config snap={snap} busy={busy} run={run} />}
             {tab === "tools" && <Tools snap={snap} busy={busy} run={run} />}
             {tab === "downloads" && <Downloads snap={snap} run={run} busy={busy} />}
-            {tab === "settings" && <SettingsView snap={snap} run={run} />}
           </>
         )}
       </main>
@@ -123,6 +132,8 @@ type Run = (key: string, fn: () => Promise<unknown>, okText?: string) => Promise
 function Services({ snap, busy, anyBusy, run }: { snap: Snapshot; busy: Record<string, boolean>; anyBusy: boolean; run: Run }) {
   const running = snap.services.filter((s) => s.state === "running").length;
   const conflicts = snap.services.filter((s) => s.state !== "running" && s.conflict).length;
+  const wanted = snap.services.filter((s) => snap.settings.start_all.includes(s.kind));
+  const allUp = wanted.length > 0 && wanted.every((s) => s.state === "running");
   const startAll = () => run("all", async () => {
     const errs = await invoke<string[]>("start_all");
     if (errs.length) throw errs.join("\n");
@@ -132,8 +143,8 @@ function Services({ snap, busy, anyBusy, run }: { snap: Snapshot; busy: Record<s
       <div className="head">
         <div><h1>{t("Services")}</h1><p>{t("Home")} <span className="mono">{snap.home}</span></p></div>
         <div className="row">
-          <button className="btn" disabled={anyBusy || running === 0} onClick={() => run("all", () => invoke("stop_all"))}>{t("Stop All")}</button>
-          <button className="btn primary" disabled={anyBusy} onClick={startAll}>{busy.all ? t("Starting…") : t("Start All")}</button>
+          <button className="btn stopall" disabled={anyBusy || running === 0} onClick={() => run("all", () => invoke("stop_all"))}>{t("Stop All")}</button>
+          {!allUp && <button className="btn primary" disabled={anyBusy} onClick={startAll}>{busy.all ? t("Starting…") : t("Start All")}</button>}
         </div>
       </div>
       {snap.legacy && (
@@ -192,6 +203,8 @@ function ServiceRow({ s, snap, busy, run }: { s: Status; snap: Snapshot; busy: b
 }
 
 function Sites({ snap, busy, run }: { snap: Snapshot; busy: Record<string, boolean>; run: Run }) {
+  const [tun, setTun] = useState<TunnelStatus | null>(null);
+  useEffect(() => { invoke<TunnelStatus>("tunnel_status").then(setTun); }, [snap, busy]);
   const port = snap.settings.ports.http;
   const [creating, setCreating] = useState(false);
   const [dbs, setDbs] = useState<string[]>([]);
@@ -228,6 +241,7 @@ function Sites({ snap, busy, run }: { snap: Snapshot; busy: Record<string, boole
                     <td><a className="domain" href={url} target="_blank" rel="noreferrer">{s.domain}</a></td>
                     <td className="mono muted">{s.root}</td>
                     <td style={{ whiteSpace: "nowrap", textAlign: "right" }}>
+                      <ShareButton name={s.name} domain={s.domain} share={tun?.shares.find((x) => x.site === s.name)} run={run} busy={busy} />
                       <button className="icon-btn" title={t("Open folder")} aria-label={t("Open folder")} onClick={() => invoke("open_path", { path: s.root })}>
                         <Icon d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></button>
                       {dbs.includes(s.name.replace(/-/g, "_")) && (
@@ -338,7 +352,7 @@ function Downloads({ snap, run, busy }: { snap: Snapshot; run: Run; busy: Record
   );
 }
 
-function SettingsView({ snap, run }: { snap: Snapshot; run: Run }) {
+function SettingsView({ snap, run, section }: { snap: Snapshot; run: Run; section: string }) {
   const [s, setS] = useState<Settings>(snap.settings);
   const [check, setCheck] = useState<Record<number, PortInfo>>({});
   const setPort = (k: keyof Settings["ports"], v: string) => setS({ ...s, ports: { ...s.ports, [k]: Number(v) || 0 } });
@@ -359,13 +373,13 @@ function SettingsView({ snap, run }: { snap: Snapshot; run: Run }) {
   return (
     <>
       <div className="head">
-        <div><h1>{t("Settings")}</h1><p>{t("Saved to")} <span className="mono">{snap.home}\wagon-r.json</span>. Restart a service to apply.</p></div>
+        <div><h1>{t(SECTION_TITLE[section] ?? "Settings")}</h1><p>{t("Saved to")} <span className="mono">{snap.home}\wagon-r.json</span>. Restart a service to apply.</p></div>
         <div className="row">
-          <button className="btn" onClick={testPorts}>{t("Check ports")}</button>
+          {section === "ports" && <button className="btn" onClick={testPorts}>{t("Check ports")}</button>}
           <button className="btn primary" onClick={() => run("save", () => invoke("save_settings", { settings: s }), t("Settings saved"))}>{t("Save")}</button>
         </div>
       </div>
-      <div className="card">
+      {section === "ports" && <div className="card">
         <div className="title">{t("Ports")}</div>
         <div className="form">
           {PortField({ k: "http", label: "Apache HTTP" })}
@@ -378,8 +392,8 @@ function SettingsView({ snap, run }: { snap: Snapshot; run: Run }) {
           {PortField({ k: "mailpit_smtp", label: "Mailpit SMTP" })}
           {PortField({ k: "mailpit_ui", label: "Mailpit web UI" })}
         </div>
-      </div>
-      <div className="card">
+      </div>}
+      {section === "general" && <div className="card">
         <div className="title">{t("Paths & behaviour")}</div>
         <div className="form">
           <label>{t("Document root (empty = home\\www)")}<input type="text" className="mono" value={s.www ?? ""} onChange={(e) => setS({ ...s, www: e.target.value || null })} /></label>
@@ -401,7 +415,7 @@ function SettingsView({ snap, run }: { snap: Snapshot; run: Run }) {
             <select value={s.theme} onChange={(e) => setS({ ...s, theme: e.target.value })}><option value="dark">{t("Dark")}</option><option value="light">{t("Light")}</option></select>
           </label>
         </div>
-      </div>
+      </div>}
     </>
   );
 }
@@ -940,5 +954,125 @@ function PortsPanel({ run, busy }: { run: Run; busy: Record<string, boolean> }) 
         )}
       </div>
     </div>
+  );
+}
+
+const SECTION_TITLE: Record<string, string> = { general: "General", ports: "Ports", tunnel: "Cloudflare Tunnel", about: "About" };
+
+function SettingsPage({ snap, run, busy, onBack, onAbout }: { snap: Snapshot; run: Run; busy: Record<string, boolean>; onBack: () => void; onAbout: () => void }) {
+  const [sec, setSec] = useState("general");
+  const items: [string, string, string][] = [
+    ["general", "General", "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-2.9 1.2V21a2 2 0 1 1-4 0v-.1A1.7 1.7 0 0 0 7 19.4l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1A1.7 1.7 0 0 0 3 13.7H3a2 2 0 1 1 0-4h.1A1.7 1.7 0 0 0 4.6 7l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1A1.7 1.7 0 0 0 10.3 3V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 2.9 1.2l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0 1.2 2.9H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"],
+    ["ports", "Ports", "M4 12h16M4 6h16M4 18h10"],
+    ["tunnel", "Cloudflare Tunnel", "M7 18a5 5 0 1 1 .9-9.9A6 6 0 0 1 19 10a4 4 0 0 1-1 8z"],
+  ];
+  useEffect(() => { const k = (e: KeyboardEvent) => e.key === "Escape" && onBack(); window.addEventListener("keydown", k); return () => window.removeEventListener("keydown", k); }, []);
+  return (
+    <div className="shell">
+      <aside className="side">
+        <button className="nav back" onClick={onBack}><Icon d="M15 18l-6-6 6-6" /><span className="label">{t("Back to app")}</span></button>
+        <div className="side-title">{t("Settings")}</div>
+        {items.map(([k, label, d]) => (
+          <button key={k} className={`nav ${sec === k ? "active" : ""}`} aria-current={sec === k} onClick={() => setSec(k)}>
+            <Icon d={d} /><span className="label">{t(label)}</span>
+          </button>
+        ))}
+        <div className="foot">
+          <button className="nav" style={{ width: "100%", padding: "6px 8px" }} onClick={onAbout}>
+            <Icon d="M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 11v6M12 7.5v0" /><span className="label">{t("About")}</span>
+          </button>
+          <div className="mono" style={{ paddingLeft: 8 }}>v0.1.0 · MIT</div>
+        </div>
+      </aside>
+      <main className="main">
+        {sec === "tunnel" ? <TunnelSettings snap={snap} run={run} busy={busy} /> : <SettingsView key={sec} snap={snap} run={run} section={sec} />}
+      </main>
+    </div>
+  );
+}
+
+interface TunnelCfg { token: string; api_token: string; domain: string }
+interface TunnelStatus { installed: boolean; connector: boolean; account?: string; tunnel_id?: string; shares: { site: string; url: string; mode: string }[] }
+
+function TunnelSettings({ snap, run, busy }: { snap: Snapshot; run: Run; busy: Record<string, boolean> }) {
+  const [c, setC] = useState<TunnelCfg>((snap.settings as any).tunnel ?? { token: "", api_token: "", domain: "" });
+  const [st, setSt] = useState<TunnelStatus | null>(null);
+  const [show, setShow] = useState(false);
+  const [msg, setMsg] = useState("");
+  useEffect(() => { invoke<TunnelStatus>("tunnel_status").then(setSt); }, [snap]);
+  const save = () => run("tunnel", () => invoke("save_settings", { settings: { ...snap.settings, tunnel: c } }), t("Settings saved"));
+  const verify = () => run("tverify", async () => { await invoke("save_settings", { settings: { ...snap.settings, tunnel: c } }); setMsg(await invoke<string>("tunnel_verify")); });
+  const domainMode = !!(c.token && c.api_token && c.domain);
+  return (
+    <>
+      <div className="head">
+        <div><h1>{t("Cloudflare Tunnel")}</h1><p>{t("Share a site on the internet so anyone can test it. Each site gets its own public address.")}</p></div>
+        <div className="row">
+          <button className="btn" disabled={busy.tverify || !c.token} onClick={verify}>{busy.tverify ? t("Checking…") : t("Check")}</button>
+          <button className="btn primary" disabled={busy.tunnel} onClick={save}>{t("Save")}</button>
+        </div>
+      </div>
+      <div className="card" style={{ padding: "14px 16px", display: "grid", gap: 6 }}>
+        <div className="row" style={{ gap: 8 }}>
+          <span className={`dot ${domainMode ? "running" : ""}`} />
+          <b>{domainMode ? t("Your domain") : t("Quick mode")}</b>
+        </div>
+        <span className="muted" style={{ fontSize: 13 }}>{domainMode
+          ? `${t("Site")} blog → https://blog.${c.domain.replace(/^\.+|\.+$/g, "")}`
+          : t("No account needed: each shared site gets a random https://….trycloudflare.com address. Add a tunnel token, API token and domain below for stable addresses on your own domain.")}</span>
+        {msg && <span className="msg" style={{ color: "var(--accent)" }}>{msg}</span>}
+      </div>
+      <div className="card">
+        <div className="title">{t("Your Cloudflare account")} <span className="muted" style={{ fontWeight: 400 }}>({t("optional")})</span></div>
+        <div className="form">
+          <label>{t("Tunnel token")}
+            <span className="row" style={{ gap: 6 }}>
+              <input type={show ? "text" : "password"} className="mono" style={{ flex: 1 }} value={c.token} placeholder="eyJhIjoi…" autoComplete="off" spellCheck={false}
+                onChange={(e) => setC({ ...c, token: e.target.value.trim().replace(/^.*--token\s+/, "").replace(/^.*service install\s+/, "") })} />
+              <button className="btn sm" type="button" onClick={() => setShow(!show)}>{show ? t("Hide") : t("Show")}</button>
+            </span>
+            <span className="muted" style={{ fontSize: 12 }}>{t("Zero Trust → Networks → Tunnels → Create a tunnel (Cloudflared) → copy the token from the install command. Pasting the whole command works too.")}</span>
+            {st?.tunnel_id && <span className="mono muted" style={{ fontSize: 12 }}>tunnel {st.tunnel_id}</span>}
+          </label>
+          <label>{t("API token")}
+            <input type="password" className="mono" value={c.api_token} autoComplete="off" spellCheck={false} onChange={(e) => setC({ ...c, api_token: e.target.value.trim() })} />
+            <span className="muted" style={{ fontSize: 12 }}>{t("My Profile → API Tokens → Create token with: Account · Cloudflare Tunnel · Edit and Zone · DNS · Edit.")}</span>
+          </label>
+          <label>{t("Domain")}
+            <input type="text" className="mono" value={c.domain} placeholder="example.com" onChange={(e) => setC({ ...c, domain: e.target.value.trim().toLowerCase() })} />
+          </label>
+        </div>
+        <div className="muted" style={{ padding: "0 16px 14px", fontSize: 12 }}>{t("Tokens are saved only on this computer, in")} <span className="mono">{snap.home}\wagon-r.json</span>.</div>
+      </div>
+      <div className="card">
+        <div className="title">{t("Shared now")}</div>
+        {!st?.shares.length ? <div className="empty">{t("Nothing shared. Use the cloud button next to a site in Sites.")}</div> : (
+          <table className="ptable"><tbody>
+            {st.shares.map((x) => <tr key={x.site}><td className="mono">{x.site}</td><td><a href={x.url} target="_blank" rel="noreferrer" className="mono">{x.url}</a></td>
+              <td style={{ textAlign: "right" }}><button className="btn sm danger" onClick={() => run("unshare-" + x.site, () => invoke("site_unshare", { site: x.site }))}>{t("Stop")}</button></td></tr>)}
+          </tbody></table>
+        )}
+      </div>
+    </>
+  );
+}
+
+function ShareButton({ name, domain, share, run, busy }: { name: string; domain: string; share?: { url: string }; run: Run; busy: Record<string, boolean> }) {
+  const k = "share-" + name;
+  const [copied, setCopied] = useState(false);
+  if (share) return (
+    <span className="share-on">
+      <a href={share.url} target="_blank" rel="noreferrer" className="mono">{share.url.replace("https://", "")}</a>
+      <button className="icon-btn" title={t("Copy")} aria-label={t("Copy")} onClick={() => { navigator.clipboard.writeText(share.url); setCopied(true); setTimeout(() => setCopied(false), 1200); }}>
+        <Icon d={copied ? "M5 12l5 5L20 7" : "M8 8h11v11H8zM5 16V5h11"} /></button>
+      <button className="icon-btn on" title={t("Stop sharing")} aria-label={t("Stop sharing")} onClick={() => run("unshare-" + name, () => invoke("site_unshare", { site: name }))}>
+        <Icon d="M7 18a5 5 0 1 1 .9-9.9A6 6 0 0 1 19 10a4 4 0 0 1-1 8zM9 13l6 0" /></button>
+    </span>
+  );
+  return (
+    <button className="icon-btn" disabled={busy[k]} title={t("Share on the internet (Cloudflare Tunnel)")} aria-label={t("Share on the internet")}
+      onClick={() => run(k, () => invoke("site_share", { site: name, domain }), t("Public address ready"))}>
+      {busy[k] ? <span className="spin" /> : <Icon d="M7 18a5 5 0 1 1 .9-9.9A6 6 0 0 1 19 10a4 4 0 0 1-1 8zM12 15V9M9.5 11.5L12 9l2.5 2.5" />}
+    </button>
   );
 }

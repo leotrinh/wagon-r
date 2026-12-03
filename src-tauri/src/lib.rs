@@ -10,6 +10,7 @@ pub mod phpext;
 pub mod ports;
 pub mod services;
 pub mod sites;
+pub mod tunnel;
 pub mod ssl;
 pub mod vhost;
 
@@ -311,6 +312,30 @@ async fn list_listeners() -> R<Vec<ports::PortInfo>> {
 }
 
 #[tauri::command]
+fn tunnel_status(app: tauri::AppHandle) -> tunnel::TunnelStatus {
+    let s = app.state::<App>().settings.lock().unwrap().clone();
+    tunnel::status(&s)
+}
+
+#[tauri::command]
+async fn tunnel_verify(app: tauri::AppHandle) -> R<String> {
+    let s = app.state::<App>().settings.lock().unwrap().clone();
+    tauri::async_runtime::spawn_blocking(move || tunnel::verify(&s)).await.map_err(e)?.map_err(e)
+}
+
+#[tauri::command]
+async fn site_share(app: tauri::AppHandle, site: String, domain: String) -> R<tunnel::Share> {
+    let s = app.state::<App>().settings.lock().unwrap().clone();
+    tauri::async_runtime::spawn_blocking(move || tunnel::share(&s, &site, &domain)).await.map_err(e)?.map_err(e)
+}
+
+#[tauri::command]
+async fn site_unshare(app: tauri::AppHandle, site: String) -> R<()> {
+    let s = app.state::<App>().settings.lock().unwrap().clone();
+    tauri::async_runtime::spawn_blocking(move || tunnel::unshare(&s, &site)).await.map_err(e)
+}
+
+#[tauri::command]
 async fn list_dbs(app: tauri::AppHandle) -> R<Vec<String>> {
     let s = app.state::<App>().settings.lock().unwrap().clone();
     tauri::async_runtime::spawn_blocking(move || sites::list_dbs(&s)).await.map_err(e)
@@ -515,7 +540,7 @@ fn show_main(app: &tauri::AppHandle) {
 fn quit(app: &tauri::AppHandle) {
     let st = app.state::<App>();
     let s = st.settings.lock().unwrap().clone();
-    st.manager.lock().unwrap().stop_all(&s); sites::stop_db_manager();
+    st.manager.lock().unwrap().stop_all(&s); sites::stop_db_manager(); tunnel::stop_all();
     app.exit(0);
 }
 
@@ -567,12 +592,14 @@ pub fn run() {
     let settings = Settings::load(&config::default_home()).expect("cannot create Wagon R home");
     let minimized = std::env::args().any(|a| a == "--minimized");
     tauri::Builder::default()
+        // one Wagon R at a time: a second launch just brings the running one to front
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
         .manage(App { settings: Mutex::new(settings), manager: Mutex::new(services::Manager::default()) })
         .invoke_handler(tauri::generate_handler![
             snapshot, service, start_all, stop_all, set_version, save_settings, port_check, reload_sites,
             sync_hosts, log_list, log_tail, log_clear, catalog, download, open_path, config_test,
             install_missing, missing, ssl_status, ssl_enable, ssl_disable, autostart_get, autostart_set,
-            import_inspect, import_run, create_site, list_dbs, open_db, move_legacy, kill_pid, reset_reserved_ports, reveal_path, list_listeners, php_exts, php_ext_set, php_ext_install, conf_get, conf_save
+            import_inspect, import_run, create_site, list_dbs, open_db, move_legacy, kill_pid, reset_reserved_ports, reveal_path, list_listeners, tunnel_status, tunnel_verify, site_share, site_unshare, php_exts, php_ext_set, php_ext_install, conf_get, conf_save
         ])
         .setup(move |app| {
             build_tray(app)?;
