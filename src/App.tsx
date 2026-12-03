@@ -15,13 +15,14 @@ interface Settings {
   ports: { http: number; nginx: number; mysql: number; php_fcgi: number; https: number; nginx_https: number; redis: number; mailpit_smtp: number; mailpit_ui: number };
   versions: Record<Kind, string | null>; start_all: string[]; theme: string;
   ssl: boolean; start_all_on_launch: boolean; close_to_tray: boolean; lang: string;
+  php_ini: Record<string, string>; php_ext?: string[] | null;
 }
 interface Snapshot { settings: Settings; home: string; www: string; services: Status[]; installs: Install[]; sites: Site[]; legacy?: string | null }
 interface Entry { kind: Kind; version: string; url: string; note?: string }
 
 const LABEL: Record<Kind, string> = { apache: "Apache", nginx: "Nginx", php: "PHP (FastCGI)", mysql: "MySQL", redis: "Redis", mailpit: "Mailpit" };
 const ALL_KINDS: Kind[] = ["apache", "nginx", "php", "mysql", "redis", "mailpit"];
-type Tab = "services" | "sites" | "logs" | "tools" | "downloads" | "settings";
+type Tab = "services" | "sites" | "config" | "logs" | "tools" | "downloads" | "settings";
 
 const Icon = ({ d }: { d: string }) => (
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d={d} /></svg>
@@ -30,6 +31,7 @@ const ICONS: Record<Tab, string> = {
   services: "M4 6h16M4 12h16M4 18h16M7 6v0M7 12v0M7 18v0",
   sites: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM3 12h18M12 3c3 3.5 3 14.5 0 18M12 3c-3 3.5-3 14.5 0 18",
   logs: "M5 4h14v16H5zM8 8h8M8 12h8M8 16h5",
+  config: "M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0M14 4v4M8 10v4M16 16v4",
   tools: "M14 7l3-3 3 3-3 3M17 4v0M4 20l9-9M12 4a4 4 0 0 0 5 5M4 4l4 4",
   downloads: "M12 4v11M7 10l5 5 5-5M5 20h14",
   settings: "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19 12l2-1-2-4-2 1-2-1V4h-4v3l-2 1-2-1-2 4 2 1v0l-2 1 2 4 2-1 2 1v3h4v-3l2-1 2 1 2-4z",
@@ -102,6 +104,7 @@ export default function App() {
             {tab === "services" && <Services snap={snap} busy={busy} anyBusy={anyBusy} run={run} />}
             {tab === "sites" && <Sites snap={snap} busy={busy} run={run} />}
             {tab === "logs" && <Logs />}
+            {tab === "config" && <Config snap={snap} busy={busy} run={run} />}
             {tab === "tools" && <Tools snap={snap} busy={busy} run={run} />}
             {tab === "downloads" && <Downloads snap={snap} run={run} busy={busy} />}
             {tab === "settings" && <SettingsView snap={snap} run={run} />}
@@ -616,6 +619,168 @@ function NewSite({ snap, run, onClose }: { snap: Snapshot; run: Run; onClose: ()
           </div>
         </div>
       </form>
+    </div>
+  );
+}
+
+interface Ext { name: string; zend: boolean; enabled: boolean; installed: boolean; description?: string | null }
+interface ConfFiles { user_path: string; user_text: string; generated_path: string; generated_text: string }
+const CONF_KINDS: Kind[] = ["php", "apache", "nginx", "mysql"];
+const QUICK_HINT: Record<string, string> = {
+  memory_limit: "512M", upload_max_filesize: "256M", post_max_size: "256M", max_execution_time: "120",
+  max_input_vars: "5000", display_errors: "On / Off", "date.timezone": "Asia/Ho_Chi_Minh", short_open_tag: "On / Off",
+};
+
+function Config({ snap, busy, run }: { snap: Snapshot; busy: Record<string, boolean>; run: Run }) {
+  const [kind, setKind] = useState<Kind>("php");
+  const installed = (k: Kind) => snap.installs.some((i) => i.kind === k);
+  return (
+    <>
+      <div className="head">
+        <div><h1>{t("Config")}</h1><p>{t("Your settings are kept in separate files, so Wagon R never overwrites them.")}</p></div>
+      </div>
+      <div className="seg" role="tablist" aria-label={t("Service")}>
+        {CONF_KINDS.map((k) => (
+          <button key={k} role="tab" aria-selected={kind === k} className={kind === k ? "on" : ""} onClick={() => setKind(k)}>
+            {LABEL[k].replace(" (FastCGI)", "")}{!installed(k) && <span className="muted"> ·</span>}
+          </button>
+        ))}
+      </div>
+      {!installed(kind) ? <div className="card"><div className="empty">{LABEL[kind]} {t("is not installed yet")}</div></div> : (
+        <>
+          {kind === "php" && <PhpQuick snap={snap} busy={busy} run={run} />}
+          {kind === "php" && <PhpExtensions run={run} busy={busy} />}
+          <ConfEditor key={kind} kind={kind} run={run} busy={busy} />
+        </>
+      )}
+    </>
+  );
+}
+
+const restartIfRunning = async (snap: Snapshot, k: Kind) => {
+  if (snap.services.some((x) => x.kind === k && x.state === "running")) await invoke("service", { name: k, action: "restart" });
+};
+
+function PhpQuick({ snap, busy, run }: { snap: Snapshot; busy: Record<string, boolean>; run: Run }) {
+  const [vals, setVals] = useState<Record<string, string>>(snap.settings.php_ini ?? {});
+  const [extra, setExtra] = useState({ k: "", v: "" });
+  const dirty = JSON.stringify(vals) !== JSON.stringify(snap.settings.php_ini ?? {});
+  const save = () => run("phpquick", async () => {
+    await invoke("save_settings", { settings: { ...snap.settings, php_ini: vals } });
+    await restartIfRunning(snap, "php");
+  }, t("PHP settings applied"));
+  return (
+    <div className="card">
+      <div className="title">{t("Quick settings")} <span className="muted mono" style={{ fontWeight: 400 }}>php.ini</span></div>
+      <div className="quick">
+        {Object.entries(vals).map(([k, v]) => (
+          <label key={k} className="field">
+            <span className="mono">{k}</span>
+            <div className="row" style={{ gap: 6, flexWrap: "nowrap" }}>
+              <input type="text" className="mono" value={v} placeholder={QUICK_HINT[k] ?? ""} onChange={(e) => setVals({ ...vals, [k]: e.target.value })} />
+              <button className="icon-btn" title={t("Remove")} aria-label={`${t("Remove")} ${k}`} onClick={() => { const n = { ...vals }; delete n[k]; setVals(n); }}>✕</button>
+            </div>
+          </label>
+        ))}
+      </div>
+      <div className="row" style={{ padding: "0 16px 14px", gap: 8 }}>
+        <input type="text" className="mono" style={{ maxWidth: 220 }} placeholder="opcache.enable" aria-label={t("Directive")} value={extra.k} onChange={(e) => setExtra({ ...extra, k: e.target.value.trim() })} />
+        <input type="text" className="mono" style={{ maxWidth: 140 }} placeholder="1" aria-label={t("Value")} value={extra.v} onChange={(e) => setExtra({ ...extra, v: e.target.value })} />
+        <button className="btn sm" disabled={!extra.k} onClick={() => { setVals({ ...vals, [extra.k]: extra.v }); setExtra({ k: "", v: "" }); }}>+ {t("Add")}</button>
+        <span style={{ flex: 1 }} />
+        <button className="btn primary" disabled={!dirty || busy.phpquick} onClick={save}>{busy.phpquick ? t("Applying…") : t("Save & apply")}</button>
+      </div>
+    </div>
+  );
+}
+
+function PhpExtensions({ run, busy }: { run: Run; busy: Record<string, boolean> }) {
+  const [list, setList] = useState<Ext[] | null>(null);
+  const [q, setQ] = useState("");
+  const [step, setStep] = useState<string | null>(null);
+  const load = useCallback(() => invoke<Ext[]>("php_exts").then(setList).catch(() => setList([])), []);
+  useEffect(() => { load(); }, [load]);
+  useEffect(() => { const un = listen<string>("ext-step", (e) => setStep(e.payload)); return () => { un.then((f) => f()); }; }, []);
+  const toggle = (x: Ext) => run("ext-" + x.name, async () => { await invoke("php_ext_set", { name: x.name, on: !x.enabled }); await load(); });
+  const get = (name: string) => run("ext-" + name, async () => {
+    setStep(t("Looking for a matching build…"));
+    try { await invoke("php_ext_install", { name }); } finally { setStep(null); }
+    await load();
+  }, `${name} ${t("installed and enabled")}`);
+  const shown = (list ?? []).filter((x) => !q || x.name.includes(q.toLowerCase()));
+  const working = Object.keys(busy).some((k) => k.startsWith("ext-") && busy[k]);
+  const name = q.trim().toLowerCase();
+  return (
+    <div className="card">
+      <div className="title" style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+        <span>{t("Extensions")}</span>
+        <span className="muted" style={{ fontWeight: 400, fontSize: 12 }}>{t("Missing ones are found on PECL, xdebug.org and ioncube.com for your PHP version.")}</span>
+        <span style={{ flex: 1 }} />
+        <input type="search" className="mono" style={{ maxWidth: 220 }} placeholder={t("Search or PECL name")} aria-label={t("Search extensions")} value={q} onChange={(e) => setQ(e.target.value)} />
+      </div>
+      {step && <div className="muted" role="status" style={{ padding: "8px 16px" }}>⏳ {step}</div>}
+      {list === null ? <div className="empty">{t("Loading…")}</div> : (
+        <div className="exts">
+          {shown.map((x) => (
+            <div key={x.name} className={`ext ${x.enabled ? "on" : ""}`}>
+              <div style={{ minWidth: 0 }}>
+                <div className="mono" style={{ fontWeight: 600 }}>{x.name}{x.zend && <span className="tag">zend</span>}</div>
+                {x.description && <div className="muted" style={{ fontSize: 12 }}>{t(x.description)}</div>}
+              </div>
+              {x.installed ? (
+                <button role="switch" aria-checked={x.enabled} aria-label={x.name} className={`switch ${x.enabled ? "on" : ""}`} disabled={busy["ext-" + x.name] || working} onClick={() => toggle(x)}><span /></button>
+              ) : (
+                <button className="btn sm" disabled={working} onClick={() => get(x.name)}>{busy["ext-" + x.name] ? t("Installing…") : t("Get")}</button>
+              )}
+            </div>
+          ))}
+          {name && /^[a-z0-9_]+$/.test(name) && !(list ?? []).some((x) => x.name === name) && (
+            <div className="ext">
+              <div><div className="mono" style={{ fontWeight: 600 }}>{name}</div><div className="muted" style={{ fontSize: 12 }}>{t("Search PECL for a build that fits this PHP")}</div></div>
+              <button className="btn sm primary" disabled={working} onClick={() => get(name)}>{t("Find & install")}</button>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ConfEditor({ kind, run, busy }: { kind: Kind; run: Run; busy: Record<string, boolean> }) {
+  const [f, setF] = useState<ConfFiles | null>(null);
+  const [text, setText] = useState("");
+  const [showGen, setShowGen] = useState(false);
+  const load = useCallback(() => invoke<ConfFiles>("conf_get", { name: kind }).then((x) => { setF(x); setText(x.user_text); }), [kind]);
+  useEffect(() => { load(); }, [load]);
+  if (!f) return <div className="card"><div className="empty">{t("Loading…")}</div></div>;
+  const dirty = text !== f.user_text.replace(/\r\n/g, "\n");
+  const file = f.user_path.split(/[\\/]/).pop();
+  return (
+    <div className="card">
+      <div className="title" style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+        <span>{t("Your settings")} <span className="mono muted" style={{ fontWeight: 400 }}>{file}</span></span>
+        <span style={{ flex: 1 }} />
+        <button className="btn sm" onClick={() => invoke("open_path", { path: f.user_path.replace(/[\\/][^\\/]+$/, "") })}>{t("Open folder")}</button>
+        <button className="btn sm" aria-expanded={showGen} onClick={() => { setShowGen(!showGen); if (!showGen) load(); }}>{showGen ? t("Hide generated") : t("View generated")}</button>
+      </div>
+      <div style={{ padding: "12px 16px", display: "grid", gap: 10 }}>
+        <textarea className="code" spellCheck={false} aria-label={file} value={text} onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => { if ((e.ctrlKey || e.metaKey) && e.key === "s") { e.preventDefault(); if (dirty) (document.getElementById("conf-save") as HTMLButtonElement)?.click(); } }} />
+        <div className="row" style={{ justifyContent: "space-between" }}>
+          <span className="muted mono" style={{ fontSize: 12, overflow: "hidden", textOverflow: "ellipsis" }}>{f.user_path}</span>
+          <div className="row">
+            <button className="btn" disabled={!dirty} onClick={() => setText(f.user_text)}>{t("Revert")}</button>
+            <button id="conf-save" className="btn primary" disabled={!dirty || busy["conf-" + kind]} onClick={() => run("conf-" + kind, async () => { await invoke("conf_save", { name: kind, text }); await load(); }, t("Saved and applied"))}>
+              {busy["conf-" + kind] ? t("Applying…") : t("Save & apply")}</button>
+          </div>
+        </div>
+        {showGen && (
+          <div>
+            <div className="muted" style={{ fontSize: 12, marginBottom: 6 }}>{t("Generated by Wagon R on every start (read-only):")} <span className="mono">{f.generated_path}</span></div>
+            <pre className="code ro">{f.generated_text}</pre>
+          </div>
+        )}
+      </div>
     </div>
   );
 }

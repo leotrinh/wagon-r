@@ -111,7 +111,10 @@ ProxyFCGISetEnvIf "reqenv('SCRIPT_FILENAME') =~ m#^proxy:fcgi://[^/]+/(.*)$#" SC
     DocumentRoot "{www}"
 </VirtualHost>
 {ssl_cache}IncludeOptional "{etc}/sites/*.conf"
+# Your settings (kept across restarts)
+Include "{user}"
 "#,
+        user = fwd(&user_file(s, Kind::Apache)?),
         tmp = fwd(&s.tmp()),
         logs = fwd(&s.logs()),
         php = s.ports.php_fcgi,
@@ -151,7 +154,6 @@ http {{
     default_type application/octet-stream;
     access_log "{logs}/nginx_access.log";
     sendfile off;
-    client_max_body_size 256m;
     server {{
         listen {port} default_server;
         server_name localhost;
@@ -164,8 +166,11 @@ http {{
         }}
     }}
     include "{sites}/*.conf";
+    # Your settings (kept across restarts)
+    include "{user}";
 }}
 "#,
+        user = fwd(&user_file(s, Kind::Nginx)?),
         logs = fwd(&s.logs()),
         tmp = fwd(&s.tmp()),
         port = s.ports.nginx,
@@ -182,7 +187,7 @@ http {{
     Ok(f)
 }
 
-const PHP_EXTS: &[&str] = &["curl", "fileinfo", "gd", "intl", "mbstring", "mysqli", "openssl", "pdo_mysql", "pdo_sqlite", "sodium", "sqlite3", "zip"];
+pub const PHP_EXTS: &[&str] = &["curl", "fileinfo", "gd", "intl", "mbstring", "mysqli", "openssl", "pdo_mysql", "pdo_sqlite", "sodium", "sqlite3", "zip"];
 
 pub fn render_php(s: &Settings, i: &Install) -> anyhow::Result<PathBuf> {
     let dir = s.etc().join("php").join(&i.version);
@@ -195,16 +200,18 @@ pub fn render_php(s: &Settings, i: &Install) -> anyhow::Result<PathBuf> {
         .unwrap_or_default();
     let mut c = base;
     c += &format!(
-        "\n\n; ---- Wagon R overrides ----\n[PHP]\nextension_dir = \"{}\"\nmemory_limit = 512M\nupload_max_filesize = 256M\npost_max_size = 256M\nmax_execution_time = 120\nerror_log = \"{}/php_error.log\"\nlog_errors = On\ndisplay_errors = On\ncgi.fix_pathinfo = 1\n; mail() goes to Mailpit\nSMTP = 127.0.0.1\nsmtp_port = {}\nsendmail_from = wagon-r@localhost\n",
+        "\n\n; ---- Wagon R overrides ----\n[PHP]\nextension_dir = \"{}\"\nerror_log = \"{}/php_error.log\"\nlog_errors = On\ncgi.fix_pathinfo = 1\n; mail() goes to Mailpit\nSMTP = 127.0.0.1\nsmtp_port = {}\nsendmail_from = wagon-r@localhost\n",
         fwd(&i.path.join("ext")),
         fwd(&s.logs()),
         s.ports.mailpit_smtp
     );
-    for e in PHP_EXTS {
-        if i.path.join(format!("ext/php_{e}.dll")).is_file() {
-            c += &format!("extension={e}\n");
-        }
+    for (k, v) in &s.php_ini {
+        c += &format!("{k} = {v}\n");
     }
+    c += &crate::phpext::ini_lines(s, i);
+    c += &format!("\n; ---- Your settings: {} ----\n", fwd(&user_file(s, Kind::Php)?));
+    c += &fs::read_to_string(user_file(s, Kind::Php)?).unwrap_or_default();
+    c += "\n";
     let f = dir.join("php.ini");
     fs::write(&f, c)?;
     Ok(f)
@@ -224,6 +231,7 @@ pub fn render_mysql(s: &Settings, i: &Install) -> anyhow::Result<PathBuf> {
     // 8.4 disables the old auth plugin; users imported from older stacks still need it.
     let v = discovery::version_key(&i.version);
     let c = if v.as_slice() >= &[8, 4][..] { c.replacen("[mysqld]\n", "[mysqld]\nmysql_native_password=ON\n", 1) } else { c };
+    let c = format!("{c}\n# Your settings (kept across restarts)\n!include {}\n", user_file(s, Kind::Mysql)?.display());
     let f = dir.join("my.ini");
     fs::write(&f, c)?;
     Ok(f)
@@ -430,5 +438,33 @@ impl Drop for Manager {
         for (_, r) in self.procs.iter_mut() {
             kill_tree(r.child.id());
         }
+    }
+}
+
+/// Hand-written settings per service. Created once with a short guide, never overwritten.
+pub fn user_file(s: &Settings, k: Kind) -> anyhow::Result<PathBuf> {
+    let (dir, name, body) = match k {
+        Kind::Php => ("php", "user.ini", "; Your php.ini lines. They come last, so they win over Wagon R's settings.\n; Example:\n; opcache.enable = 1\n"),
+        Kind::Apache => ("apache", "user.conf", "# Your Apache directives (included at the end of httpd.conf).\n# Example:\n# Timeout 600\n"),
+        Kind::Nginx => ("nginx", "user.conf", "# Your nginx directives inside http { } (server blocks are fine too).\n# nginx rejects a directive set twice, so change values here instead of adding a copy.\nclient_max_body_size 256m;\n"),
+        Kind::Mysql => ("mysql", "user.cnf", "# Your MySQL settings. Keep the [mysqld] header.\n[mysqld]\n# innodb_buffer_pool_size = 512M\n# max_allowed_packet = 256M\n"),
+        _ => anyhow::bail!("{} has no config file", k.id()),
+    };
+    let d = s.etc().join(dir);
+    fs::create_dir_all(&d)?;
+    let f = d.join(name);
+    if !f.exists() { fs::write(&f, body)?; }
+    Ok(f)
+}
+
+/// The generated main config of a service (rendering it fresh).
+pub fn generated_file(s: &Settings, k: Kind) -> anyhow::Result<PathBuf> {
+    let i = discovery::selected(s, k).with_context(|| format!("{} is not installed", k.id()))?;
+    match k {
+        Kind::Php => render_php(s, &i),
+        Kind::Apache => render_apache(s, &i),
+        Kind::Nginx => render_nginx(s, &i),
+        Kind::Mysql => render_mysql(s, &i),
+        _ => anyhow::bail!("{} has no config file", k.id()),
     }
 }

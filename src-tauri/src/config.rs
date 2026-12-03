@@ -66,6 +66,10 @@ pub struct Settings {
     pub start_all_on_launch: bool,
     /// Close button hides to tray instead of quitting.
     pub close_to_tray: bool,
+    /// PHP quick settings written into php.ini (memory_limit, upload_max_filesize, ...).
+    pub php_ini: std::collections::BTreeMap<String, String>,
+    /// Enabled PHP extensions (file stem without php_), None = Wagon R defaults.
+    pub php_ext: Option<Vec<String>>,
 }
 
 impl Default for Settings {
@@ -83,8 +87,16 @@ impl Default for Settings {
             ssl: false,
             start_all_on_launch: false,
             close_to_tray: true,
+            php_ini: default_php_ini(),
+            php_ext: None,
         }
     }
+}
+
+pub fn default_php_ini() -> std::collections::BTreeMap<String, String> {
+    [("memory_limit", "512M"), ("upload_max_filesize", "256M"), ("post_max_size", "256M"), ("max_execution_time", "120"),
+     ("max_input_vars", "5000"), ("display_errors", "On"), ("date.timezone", "UTC"), ("short_open_tag", "Off")]
+        .iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
 }
 
 pub fn default_home() -> PathBuf {

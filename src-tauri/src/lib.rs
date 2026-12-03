@@ -6,6 +6,7 @@ pub mod dbimport;
 pub mod discovery;
 pub mod downloader;
 pub mod logs;
+pub mod phpext;
 pub mod ports;
 pub mod services;
 pub mod sites;
@@ -184,6 +185,103 @@ async fn move_legacy(app: tauri::AppHandle) -> R<String> {
     })
     .await
     .map_err(e)?
+}
+fn restart_if_running(app: &tauri::AppHandle, k: Kind) -> R<()> {
+    let st = app.state::<App>();
+    let s = st.settings.lock().unwrap().clone();
+    let mut m = st.manager.lock().unwrap();
+    if m.is_running(k) { m.restart(&s, k).map_err(e)?; }
+    drop(m);
+    let _ = app.emit("services-changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+async fn php_exts(app: tauri::AppHandle) -> R<Vec<phpext::Ext>> {
+    let s = app.state::<App>().settings.lock().unwrap().clone();
+    tauri::async_runtime::spawn_blocking(move || -> R<Vec<phpext::Ext>> {
+        let i = phpext::selected(&s).map_err(e)?;
+        Ok(phpext::list(&s, &i))
+    }).await.map_err(e)?
+}
+
+#[tauri::command]
+async fn php_ext_set(app: tauri::AppHandle, name: String, on: bool) -> R<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        {
+            let st = app.state::<App>();
+            let mut s = st.settings.lock().unwrap();
+            phpext::set(&mut s, &name, on);
+            s.save().map_err(e)?;
+        }
+        restart_if_running(&app, Kind::Php)
+    }).await.map_err(e)?
+}
+
+/// Finds, downloads and enables an extension; returns `php -m` style proof.
+#[tauri::command]
+async fn php_ext_install(app: tauri::AppHandle, name: String) -> R<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<App>();
+        let s = st.settings.lock().unwrap().clone();
+        let i = phpext::selected(&s).map_err(e)?;
+        let a2 = app.clone();
+        let url = phpext::install(&s, &i, &name, |m| { let _ = a2.emit("ext-step", m.to_string()); }).map_err(e)?;
+        let s2 = {
+            let mut g = st.settings.lock().unwrap();
+            phpext::set(&mut g, &name, true);
+            g.save().map_err(e)?;
+            g.clone()
+        };
+        let (mods, err) = phpext::loaded_modules(&s2, &i).map_err(e)?;
+        if !mods.iter().any(|m| m == phpext::loaded_name(&name)) {
+            let mut g = st.settings.lock().unwrap();
+            phpext::set(&mut g, &name, false);
+            let _ = g.save();
+            return Err(format!("{name} was downloaded but PHP could not load it: {}", err.trim()));
+        }
+        restart_if_running(&app, Kind::Php)?;
+        Ok(url)
+    }).await.map_err(e)?
+}
+
+#[derive(Serialize)]
+struct ConfFiles { user_path: String, user_text: String, generated_path: String, generated_text: String }
+
+#[tauri::command]
+async fn conf_get(app: tauri::AppHandle, name: String) -> R<ConfFiles> {
+    let s = app.state::<App>().settings.lock().unwrap().clone();
+    tauri::async_runtime::spawn_blocking(move || -> R<ConfFiles> {
+        let k = Kind::parse(&name).ok_or("unknown service")?;
+        let u = services::user_file(&s, k).map_err(e)?;
+        let g = services::generated_file(&s, k).ok();
+        Ok(ConfFiles {
+            user_text: std::fs::read_to_string(&u).unwrap_or_default(),
+            user_path: u.display().to_string(),
+            generated_text: g.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_else(|| "(not installed)".into()),
+            generated_path: g.map(|p| p.display().to_string()).unwrap_or_default(),
+        })
+    }).await.map_err(e)?
+}
+
+/// Saves the user file, checks the result where the server has a checker, restarts if running.
+#[tauri::command]
+async fn conf_save(app: tauri::AppHandle, name: String, text: String) -> R<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let s = app.state::<App>().settings.lock().unwrap().clone();
+        let k = Kind::parse(&name).ok_or("unknown service")?;
+        let u = services::user_file(&s, k).map_err(e)?;
+        let old = std::fs::read_to_string(&u).unwrap_or_default();
+        std::fs::write(&u, text.replace("\r\n", "\n")).map_err(e)?;
+        if matches!(k, Kind::Apache | Kind::Nginx) && discovery::selected(&s, k).is_some() {
+            if let Err(err) = services::config_test(&s, k) {
+                let _ = std::fs::write(&u, old);
+                return Err(format!("Not saved, the config test failed: {err}"));
+            }
+        }
+        restart_if_running(&app, k)?;
+        Ok(u.display().to_string())
+    }).await.map_err(e)?
 }
 #[tauri::command]
 async fn list_dbs(app: tauri::AppHandle) -> R<Vec<String>> {
@@ -447,7 +545,7 @@ pub fn run() {
             snapshot, service, start_all, stop_all, set_version, save_settings, port_check, reload_sites,
             sync_hosts, log_list, log_tail, log_clear, catalog, download, open_path, config_test,
             install_missing, missing, ssl_status, ssl_enable, ssl_disable, autostart_get, autostart_set,
-            import_inspect, import_run, create_site, list_dbs, open_db, move_legacy
+            import_inspect, import_run, create_site, list_dbs, open_db, move_legacy, php_exts, php_ext_set, php_ext_install, conf_get, conf_save
         ])
         .setup(move |app| {
             build_tray(app)?;

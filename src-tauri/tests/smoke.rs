@@ -219,3 +219,48 @@ fn e_db_manager() {
     println!("{url}");
     assert!(body.contains("dbm_smoke") && !body.contains("name=\"auth[password]\""), "{}", &body[..body.len().min(1500)]);
 }
+
+/// Find + install PECL / Zend extensions for the smoke PHP and prove they load;
+/// user overrides survive re-rendering.
+#[test]
+#[ignore]
+fn f_php_extensions_and_overrides() {
+    use wagon_r_lib::{discovery::Kind, phpext, services};
+    let cache = Settings::load(&cache_home()).unwrap();
+    let home = std::env::temp_dir().join(format!("wagonr-ext-{}", std::process::id()));
+    let mut s = Settings::load(&home).unwrap();
+    s.extra_bin_roots = vec![cache.bin()];
+    let i = phpext::selected(&s).unwrap();
+    println!("PHP {:?} {:?}", i.version, phpext::meta(&i).unwrap());
+    for n in ["mongodb", "redis", "xdebug", "ioncube"] {
+        let url = phpext::install(&s, &i, n, |m| println!("  {m}")).unwrap();
+        phpext::set(&mut s, n, true);
+        println!("{n} <- {url}");
+    }
+    let (mods, err) = phpext::loaded_modules(&s, &i).unwrap();
+    for want in ["mongodb", "redis", "xdebug", "ioncube loader"] {
+        assert!(mods.iter().any(|m| m == want), "{want} not loaded: {err}");
+    }
+    assert!(err.is_empty(), "startup warnings: {err}");
+    // ionCube must be the first zend_extension
+    let ini = std::fs::read_to_string(services::render_php(&s, &i).unwrap()).unwrap();
+    assert!(ini.find("ioncube_loader").unwrap() < ini.find("zend_extension = xdebug").unwrap());
+    // user override survives and wins
+    let u = services::user_file(&s, Kind::Php).unwrap();
+    std::fs::write(&u, "memory_limit = 777M\n").unwrap();
+    let ini = services::render_php(&s, &i).unwrap();
+    let out = std::process::Command::new(i.path.join("php.exe")).arg("-c").arg(&ini).args(["-r", "echo ini_get('memory_limit');"]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "777M");
+    // disable again
+    phpext::set(&mut s, "xdebug", false);
+    let (mods, _) = phpext::loaded_modules(&s, &i).unwrap();
+    assert!(!mods.iter().any(|m| m == "xdebug"));
+    // apache / nginx / mysql user files are included and still valid
+    std::fs::write(services::user_file(&s, Kind::Apache).unwrap(), "Timeout 600\n").unwrap();
+    println!("apache: {}", services::config_test(&s, Kind::Apache).unwrap());
+    std::fs::write(services::user_file(&s, Kind::Nginx).unwrap(), "client_max_body_size 1g;\n").unwrap();
+    println!("nginx: {}", services::config_test(&s, Kind::Nginx).unwrap());
+    let my = std::fs::read_to_string(services::generated_file(&s, Kind::Mysql).unwrap()).unwrap();
+    assert!(my.contains("!include"));
+    let _ = std::fs::remove_dir_all(&home);
+}
