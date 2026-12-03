@@ -208,6 +208,8 @@ pub fn candidates(name: &str, m: &PhpMeta) -> anyhow::Result<Vec<String>> {
 /// Downloads and installs `name` into the PHP's ext folder; extra DLLs go next to php.exe.
 /// Tries newer builds first and keeps the first one this PHP can really load.
 pub fn install(s: &Settings, i: &Install, name: &str, log: impl Fn(&str)) -> anyhow::Result<String> {
+    // "mongo" is the PHP 5 driver; everyone searching it wants mongodb.
+    let name = match name { "mongo" => "mongodb", "phpredis" => "redis", "ioncube_loader" => "ioncube", n => n };
     let m = meta(i)?;
     log(&format!("Looking for {name} for PHP {} {} {}…", m.minor, if m.ts { "TS" } else { "NTS" }, m.vc));
     let mut last = String::new();

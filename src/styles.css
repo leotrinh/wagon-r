@@ -150,3 +150,5 @@ textarea.code, pre.code { width: 100%; min-height: 220px; font-family: var(--mon
 pre.code.ro { max-height: 360px; overflow: auto; white-space: pre; color: var(--muted); margin: 0; }
 input[type=search] { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 6px 8px; width: 100%; }
 @media (prefers-reduced-motion: reduce) { .switch, .switch span { transition: none; } }
+.phpver { display: flex; align-items: center; gap: 16px 24px; flex-wrap: wrap; padding: 14px 16px; }
+.phpver .seg { background: var(--bg); }

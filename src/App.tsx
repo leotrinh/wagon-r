@@ -648,8 +648,9 @@ function Config({ snap, busy, run }: { snap: Snapshot; busy: Record<string, bool
       </div>
       {!installed(kind) ? <div className="card"><div className="empty">{LABEL[kind]} {t("is not installed yet")}</div></div> : (
         <>
+          {kind === "php" && <PhpVersion snap={snap} busy={busy} run={run} />}
           {kind === "php" && <PhpQuick snap={snap} busy={busy} run={run} />}
-          {kind === "php" && <PhpExtensions run={run} busy={busy} />}
+          {kind === "php" && <PhpExtensions key={snap.settings.versions.php ?? ""} run={run} busy={busy} />}
           <ConfEditor key={kind} kind={kind} run={run} busy={busy} />
         </>
       )}
@@ -707,9 +708,11 @@ function PhpExtensions({ run, busy }: { run: Run; busy: Record<string, boolean> 
     try { await invoke("php_ext_install", { name }); } finally { setStep(null); }
     await load();
   }, `${name} ${t("installed and enabled")}`);
-  const shown = (list ?? []).filter((x) => !q || x.name.includes(q.toLowerCase()));
+  const ql = q.trim().toLowerCase();
+  const shown = (list ?? []).filter((x) => !ql || x.name.includes(ql) || x.name === ({ mongo: "mongodb", phpredis: "redis" } as Record<string, string>)[ql]);
   const working = Object.keys(busy).some((k) => k.startsWith("ext-") && busy[k]);
-  const name = q.trim().toLowerCase();
+  const ALIAS: Record<string, string> = { mongo: "mongodb", ioncube_loader: "ioncube", phpredis: "redis", memcached: "memcache", sqlserver: "sqlsrv" };
+  const name = ALIAS[q.trim().toLowerCase()] ?? q.trim().toLowerCase();
   return (
     <div className="card">
       <div className="title" style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
@@ -734,7 +737,7 @@ function PhpExtensions({ run, busy }: { run: Run; busy: Record<string, boolean> 
               )}
             </div>
           ))}
-          {name && /^[a-z0-9_]+$/.test(name) && !(list ?? []).some((x) => x.name === name) && (
+          {name && /^[a-z0-9_]+$/.test(name) && shown.length === 0 && (
             <div className="ext">
               <div><div className="mono" style={{ fontWeight: 600 }}>{name}</div><div className="muted" style={{ fontSize: 12 }}>{t("Search PECL for a build that fits this PHP")}</div></div>
               <button className="btn sm primary" disabled={working} onClick={() => get(name)}>{t("Find & install")}</button>
@@ -781,6 +784,32 @@ function ConfEditor({ kind, run, busy }: { kind: Kind; run: Run; busy: Record<st
           </div>
         )}
       </div>
+    </div>
+  );
+}
+
+function PhpVersion({ snap, busy, run }: { snap: Snapshot; busy: Record<string, boolean>; run: Run }) {
+  const all = snap.installs.filter((i) => i.kind === "php");
+  const st = snap.services.find((x) => x.kind === "php");
+  const cur = snap.settings.versions.php ?? st?.version ?? all[0]?.version;
+  const pretty = (v: string) => v.replace(/^php-/, "").replace(/-x64$/, "").replace("-nts", " NTS").replace("-ts", " TS");
+  const pick = (v: string) => run("phpver", () => invoke("set_version", { name: "php", version: v }), `PHP ${pretty(v)}`);
+  return (
+    <div className="card phpver">
+      <div>
+        <div className="muted" style={{ fontSize: 12 }}>{t("Active PHP")}</div>
+        <div className="row" style={{ gap: 10, alignItems: "baseline" }}>
+          <span className="mono" style={{ fontSize: 22, fontWeight: 700 }}>{cur ? pretty(cur) : "—"}</span>
+          <span className="row muted" style={{ gap: 6, fontSize: 12 }}><span className={`dot ${st?.state === "running" ? "running" : ""}`} aria-hidden />{st?.state === "running" ? t("running") : t("stopped")}</span>
+        </div>
+      </div>
+      <div className="seg" role="radiogroup" aria-label={t("Switch PHP version")}>
+        {all.map((i) => (
+          <button key={i.version} role="radio" aria-checked={i.version === cur} className={i.version === cur ? "on" : ""}
+            disabled={busy.phpver} onClick={() => i.version !== cur && pick(i.version)}>{pretty(i.version)}</button>
+        ))}
+      </div>
+      <span className="muted" style={{ fontSize: 12 }}>{t("Switching restarts PHP; each version keeps its own extensions.")}</span>
     </div>
   );
 }
