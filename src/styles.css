@@ -129,3 +129,6 @@ a.domain:hover { color: var(--accent-hi); text-decoration: underline; }
 .stack.on { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); background: color-mix(in srgb, var(--accent) 8%, var(--bg)); }
 .stack:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .modal { max-height: calc(100vh - 32px); overflow: auto; }
+.icon-btn { display: inline-grid; place-items: center; width: 30px; height: 30px; border: 1px solid transparent; border-radius: 8px; background: transparent; color: var(--muted); cursor: pointer; margin-left: 4px; }
+.icon-btn:hover { color: var(--accent); border-color: var(--border); background: var(--bg); }
+.icon-btn:focus-visible { outline: 2px solid var(--accent); }

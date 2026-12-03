@@ -1,5 +1,5 @@
-//! Real-service smoke tests, ignored by default. They use only Wagon R's own
-//! downloader and binaries — no other stack is needed.
+﻿//! Real-service smoke tests, ignored by default. They use only Wagon R's own
+//! downloader and binaries â€” no other stack is needed.
 //!
 //!   set WAGONR_SMOKE_HOME=D:\path\.smoke      (kept between runs as a download cache)
 //!   cargo test --test smoke -- --ignored --nocapture --test-threads=1
@@ -186,4 +186,36 @@ fn d_create_sites() {
         println!("{stack} ok -> {d}");
         let _ = std::fs::remove_dir_all(s.www().join(n));
     }
+}
+
+/// DB manager (Adminer via php -S) opens a database without a login form.
+#[test]
+#[ignore]
+fn e_db_manager() {
+    use wagon_r_lib::{discovery::Kind, services::Manager};
+    let cache = Settings::load(&cache_home()).unwrap();
+    let home = std::env::temp_dir().join(format!("wagonr-dbm-{}", std::process::id()));
+    let mut s = Settings::load(&home).unwrap();
+    s.extra_bin_roots = vec![cache.bin()];
+    s.ports.mysql = 13317;
+    s.ensure_layout().unwrap();
+    let mut m = Manager::default();
+    m.start(&s, Kind::Mysql).unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    wagon_r_lib::sites::create(&s, &wagon_r_lib::sites::NewSite { name: "dbm-smoke".into(), stack: "php".into(), database: true }, |_| {}).unwrap();
+    assert!(wagon_r_lib::sites::list_dbs(&s).contains(&"dbm_smoke".to_string()));
+    let url = wagon_r_lib::sites::db_manager(&s, Some("dbm_smoke")).unwrap();
+    // Browser-like: first hit signs in and redirects; follow it with the session cookies.
+    let c = reqwest::blocking::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    let r = c.get(&url).send().unwrap();
+    let loc = r.headers().get("location").expect("redirect after auto sign-in").to_str().unwrap().to_string();
+    let cookies: Vec<String> = r.headers().get_all("set-cookie").iter().map(|v| v.to_str().unwrap().split(';').next().unwrap().to_string()).collect();
+    let next = if loc.starts_with("http") { loc.clone() } else { format!("{}{}", url.split('?').next().unwrap().trim_end_matches('/'), loc) };
+    let body = c.get(&next).header("cookie", cookies.join("; ")).send().unwrap().text().unwrap();
+    std::fs::write(std::env::temp_dir().join("adminer-body.html"), &body).unwrap();
+    wagon_r_lib::sites::stop_db_manager();
+    m.stop_all(&s);
+    let _ = std::fs::remove_dir_all(&home);
+    println!("{url}");
+    assert!(body.contains("dbm_smoke") && !body.contains("name=\"auth[password]\""), "{}", &body[..body.len().min(1500)]);
 }

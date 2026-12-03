@@ -184,6 +184,10 @@ function ServiceRow({ s, snap, busy, run }: { s: Status; snap: Snapshot; busy: b
 function Sites({ snap, busy, run }: { snap: Snapshot; busy: Record<string, boolean>; run: Run }) {
   const port = snap.settings.ports.http;
   const [creating, setCreating] = useState(false);
+  const [dbs, setDbs] = useState<string[]>([]);
+  const mysqlUp = snap.services.some((x) => x.kind === "mysql" && x.state === "running");
+  useEffect(() => { if (mysqlUp) invoke<string[]>("list_dbs").then(setDbs).catch(() => setDbs([])); else setDbs([]); }, [mysqlUp, snap.sites.length, creating]);
+  const openDb = (db?: string) => run("db", async () => { const url = await invoke<string>("open_db", { db: db ?? null }); await invoke("open_path", { path: url }); });
   return (
     <>
       {creating && <NewSite snap={snap} run={run} onClose={() => setCreating(false)} />}
@@ -192,6 +196,7 @@ function Sites({ snap, busy, run }: { snap: Snapshot; busy: Record<string, boole
         <div className="row">
           <button className="btn primary" onClick={() => setCreating(true)}>+ {t("New site")}</button>
           <button className="btn" onClick={() => invoke("open_path", { path: snap.www })}>{t("Open www")}</button>
+          <button className="btn" disabled={!mysqlUp} title={mysqlUp ? "" : t("start MySQL first")} onClick={() => openDb()}>{t("Database")}</button>
           <button className="btn" disabled={busy.reload} onClick={() => run("reload", () => invoke("reload_sites"), t("Virtual hosts reloaded"))}>{t("Reload vhosts")}</button>
           <button className="btn" disabled={busy.hosts} onClick={() => run("hosts", async () => {
             const changed = await invoke<boolean>("sync_hosts");
@@ -202,7 +207,7 @@ function Sites({ snap, busy, run }: { snap: Snapshot; busy: Record<string, boole
       <div className="card">
         {snap.sites.length === 0 ? <div className="empty">{t("No folders yet. Create one in www and press Reload vhosts.")}</div> : (
           <table>
-            <thead><tr><th>{t("Domain")}</th><th>{t("Document root")}</th></tr></thead>
+            <thead><tr><th>{t("Domain")}</th><th>{t("Document root")}</th><th></th></tr></thead>
             <tbody>
               {snap.sites.map((s) => {
                 const url = snap.settings.ssl
@@ -212,6 +217,14 @@ function Sites({ snap, busy, run }: { snap: Snapshot; busy: Record<string, boole
                   <tr key={s.domain}>
                     <td><a className="domain" href={url} target="_blank" rel="noreferrer">{s.domain}</a></td>
                     <td className="mono muted">{s.root}</td>
+                    <td style={{ whiteSpace: "nowrap", textAlign: "right" }}>
+                      <button className="icon-btn" title={t("Open folder")} aria-label={t("Open folder")} onClick={() => invoke("open_path", { path: s.root })}>
+                        <Icon d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></button>
+                      {dbs.includes(s.name.replace(/-/g, "_")) && (
+                        <button className="icon-btn" title={`${t("Open database")} ${s.name.replace(/-/g, "_")}`} aria-label={t("Open database")} onClick={() => openDb(s.name.replace(/-/g, "_"))}>
+                          <Icon d="M4 6c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3zM4 6v6c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6" /></button>
+                      )}
+                    </td>
                   </tr>
                 );
               })}

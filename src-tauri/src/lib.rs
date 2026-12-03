@@ -152,6 +152,18 @@ async fn reload_sites(app: tauri::AppHandle) -> R<usize> {
 }
 
 #[tauri::command]
+async fn list_dbs(app: tauri::AppHandle) -> R<Vec<String>> {
+    let s = app.state::<App>().settings.lock().unwrap().clone();
+    tauri::async_runtime::spawn_blocking(move || sites::list_dbs(&s)).await.map_err(e)
+}
+
+#[tauri::command]
+async fn open_db(app: tauri::AppHandle, db: Option<String>) -> R<String> {
+    let s = app.state::<App>().settings.lock().unwrap().clone();
+    tauri::async_runtime::spawn_blocking(move || sites::db_manager(&s, db.as_deref())).await.map_err(e)?.map_err(e)
+}
+
+#[tauri::command]
 async fn create_site(app: tauri::AppHandle, site: sites::NewSite) -> R<String> {
     tauri::async_runtime::spawn_blocking(move || {
         let st = app.state::<App>();
@@ -344,7 +356,7 @@ fn show_main(app: &tauri::AppHandle) {
 fn quit(app: &tauri::AppHandle) {
     let st = app.state::<App>();
     let s = st.settings.lock().unwrap().clone();
-    st.manager.lock().unwrap().stop_all(&s);
+    st.manager.lock().unwrap().stop_all(&s); sites::stop_db_manager();
     app.exit(0);
 }
 
@@ -399,7 +411,7 @@ pub fn run() {
             snapshot, service, start_all, stop_all, set_version, save_settings, port_check, reload_sites,
             sync_hosts, log_list, log_tail, log_clear, catalog, download, open_path, config_test,
             install_missing, missing, ssl_status, ssl_enable, ssl_disable, autostart_get, autostart_set,
-            import_inspect, import_run, create_site
+            import_inspect, import_run, create_site, list_dbs, open_db
         ])
         .setup(move |app| {
             build_tray(app)?;
