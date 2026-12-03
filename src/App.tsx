@@ -17,7 +17,7 @@ interface Settings {
   ssl: boolean; start_all_on_launch: boolean; close_to_tray: boolean; lang: string;
   php_ini: Record<string, string>; php_ext?: string[] | null;
 }
-interface Snapshot { settings: Settings; home: string; www: string; services: Status[]; installs: Install[]; sites: Site[]; legacy?: string | null }
+interface Snapshot { settings: Settings; home: string; www: string; services: Status[]; installs: Install[]; sites: Site[]; legacy?: string | null; home_source: "env" | "portable" | "pointer" | "unset"; suggested_home: string; pointer_file: string }
 interface Entry { kind: Kind; version: string; url: string; note?: string }
 
 const LABEL: Record<Kind, string> = { apache: "Apache", nginx: "Nginx", php: "PHP (FastCGI)", mysql: "MySQL", redis: "Redis", mailpit: "Mailpit" };
@@ -106,7 +106,7 @@ export default function App() {
           <button className="nav" style={{ width: "100%", padding: "6px 8px" }} onClick={() => setAbout(true)}>
             <Icon d="M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 11v6M12 7.5v0" /><span className="label">{t("About")}</span>
           </button>
-          <div className="mono" style={{ paddingLeft: 8 }}>v0.1.0 · MIT</div>
+          <div className="mono" style={{ paddingLeft: 8 }}>v0.2.0 · MIT</div>
         </div>
       </aside>
       <main className="main">
@@ -122,6 +122,7 @@ export default function App() {
         )}
       </main>
       {about && <About onClose={() => setAbout(false)} />}
+      {snap?.home_source === "unset" && <FirstRunHome snap={snap} run={run} busy={busy} />}
       {toast && <div className={`toast ${toast.ok ? "ok" : ""}`} role="status" onClick={() => setToast(null)}>{toast.text}</div>}
     </div>
   );
@@ -147,7 +148,7 @@ function Services({ snap, busy, anyBusy, run }: { snap: Snapshot; busy: Record<s
           {!allUp && <button className="btn primary" disabled={anyBusy} onClick={startAll}>{busy.all ? t("Starting…") : t("Start All")}</button>}
         </div>
       </div>
-      {snap.legacy && (
+      {snap.legacy && snap.home_source !== "unset" && (
         <div className="card" style={{ padding: "12px 16px", display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap", borderColor: "var(--warn)" }}>
           <div style={{ flex: "1 1 260px" }}>{t("Found Wagon R data in")} <span className="mono">{snap.legacy}</span>. {t("Move it to")} <span className="mono">{snap.home}</span>?
             <div className="muted" style={{ fontSize: 12 }}>{t("Services stop while copying. The old folder is kept as WagonR.moved.")}</div></div>
@@ -393,6 +394,7 @@ function SettingsView({ snap, run, section }: { snap: Snapshot; run: Run; sectio
           {PortField({ k: "mailpit_ui", label: "Mailpit web UI" })}
         </div>
       </div>}
+      {section === "general" && <HomeCard snap={snap} run={run} />}
       {section === "general" && <div className="card">
         <div className="title">{t("Paths & behaviour")}</div>
         <div className="form">
@@ -543,7 +545,7 @@ function About({ onClose }: { onClose: () => void }) {
         <div className="modal-body">
           <img src="/logo.png" alt="" style={{ width: 64, height: 64, borderRadius: 14 }} />
           <div style={{ fontSize: 20, fontWeight: 700 }}>Wagon R</div>
-          <div className="muted" style={{ fontSize: 13 }}>{t("Version")} 0.1.0</div>
+          <div className="muted" style={{ fontSize: 13 }}>{t("Version")} 0.2.0</div>
           <div>{t("A fast, self-contained local web stack for Windows.")}</div>
           <div className="muted" style={{ fontSize: 13 }}>Made with <span style={{ color: "var(--err)" }}>❤️</span> by Leo</div>
           <div className="row" style={{ justifyContent: "center", marginTop: 6 }}>
@@ -981,7 +983,7 @@ function SettingsPage({ snap, run, busy, onBack, onAbout }: { snap: Snapshot; ru
           <button className="nav" style={{ width: "100%", padding: "6px 8px" }} onClick={onAbout}>
             <Icon d="M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 11v6M12 7.5v0" /><span className="label">{t("About")}</span>
           </button>
-          <div className="mono" style={{ paddingLeft: 8 }}>v0.1.0 · MIT</div>
+          <div className="mono" style={{ paddingLeft: 8 }}>v0.2.0 · MIT</div>
         </div>
       </aside>
       <main className="main">
@@ -1074,5 +1076,67 @@ function ShareButton({ name, domain, share, run, busy }: { name: string; domain:
       onClick={() => run(k, () => invoke("site_share", { site: name, domain }), t("Public address ready"))}>
       {busy[k] ? <span className="spin" /> : <Icon d="M7 18a5 5 0 1 1 .9-9.9A6 6 0 0 1 19 10a4 4 0 0 1-1 8zM12 15V9M9.5 11.5L12 9l2.5 2.5" />}
     </button>
+  );
+}
+
+function FirstRunHome({ snap, run, busy }: { snap: Snapshot; run: Run; busy: Record<string, boolean> }) {
+  const [path, setPath] = useState(snap.suggested_home);
+  return (
+    <div className="modal-bg">
+      <div className="modal" role="dialog" aria-modal="true" aria-labelledby="home-title" style={{ width: "min(520px, 100%)" }}>
+        <div className="modal-head"><span id="home-title">{t("Where should Wagon R live?")}</span></div>
+        <div style={{ padding: "16px 18px", display: "grid", gap: 10 }}>
+          <span className="muted" style={{ fontSize: 13 }}>{t("One Home folder holds everything: servers (bin), sites (www), databases (data), configs and logs. You can change it later in Settings → General.")}</span>
+          <label className="field">{t("Home folder")}
+            <input type="text" className="mono" value={path} autoFocus onChange={(e) => setPath(e.target.value)} onKeyDown={(e) => e.key === "Enter" && path.trim() && run("home", () => invoke("set_home", { path, mode: "use" }), t("Home set"))} />
+          </label>
+          <span className="muted" style={{ fontSize: 12 }}>{t("Existing Wagon R data in that folder is used as is.")}</span>
+        </div>
+        <div className="row" style={{ justifyContent: "flex-end", padding: "0 18px 16px" }}>
+          <button className="btn primary" disabled={!path.trim() || busy.home} onClick={() => run("home", () => invoke("set_home", { path, mode: "use" }), t("Home set"))}>{busy.home ? t("Setting up…") : t("Use this folder")}</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function HomeCard({ snap, run }: { snap: Snapshot; run: Run }) {
+  const [path, setPath] = useState(snap.home);
+  const [ask, setAsk] = useState<"" | "move" | "use">("");
+  const SRC: Record<string, string> = { env: "WAGONR_HOME variable", portable: "portable.flag next to wagon-r.exe", pointer: "saved choice", unset: "not chosen yet" };
+  const changed = path.trim() && path.trim().toLowerCase() !== snap.home.toLowerCase();
+  const go = (mode: "move" | "use") => { setAsk(""); run("home", () => invoke("set_home", { path, mode }), t("Home changed")); };
+  return (
+    <div className="card">
+      <div className="title">{t("Home folder")}</div>
+      <div className="form" style={{ gridTemplateColumns: "1fr" }}>
+        <label>{t("All servers, sites, databases, configs and logs live here")}
+          <span className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+            <input type="text" className="mono" style={{ flex: "1 1 280px" }} value={path} onChange={(e) => setPath(e.target.value)} />
+            <button className="btn sm" onClick={() => invoke("open_path", { path: snap.home })}>{t("Open")}</button>
+            <button className="btn sm" disabled={!changed} onClick={() => setAsk("move")}>{t("Move data here")}</button>
+            <button className="btn sm" disabled={!changed} onClick={() => setAsk("use")}>{t("Switch to this folder")}</button>
+          </span>
+          <span className="muted" style={{ fontSize: 12 }}>{t("Source")}: {t(SRC[snap.home_source])} · <span className="mono">{snap.pointer_file}</span></span>
+        </label>
+      </div>
+      {ask && (
+        <div className="modal-bg" onClick={() => setAsk("")}>
+          <div className="modal" role="alertdialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head"><span>{ask === "move" ? t("Move data to the new Home?") : t("Switch Home?")}</span></div>
+            <div style={{ padding: "14px 18px", display: "grid", gap: 8, fontSize: 13 }}>
+              <span className="mono">{snap.home} → {path}</span>
+              <span className="muted">{ask === "move"
+                ? t("All services stop, everything is copied to the new folder, then Wagon R uses it. The old folder is kept; delete it yourself when you are sure.")
+                : t("All services stop and Wagon R uses the new folder as it is (its own data, or a fresh start). Nothing is copied or deleted.")}</span>
+            </div>
+            <div className="row" style={{ justifyContent: "flex-end", gap: 8, padding: "0 18px 16px" }}>
+              <button className="btn" autoFocus onClick={() => setAsk("")}>{t("Cancel")}</button>
+              <button className="btn primary" onClick={() => go(ask)}>{ask === "move" ? t("Move data here") : t("Switch")}</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
   );
 }

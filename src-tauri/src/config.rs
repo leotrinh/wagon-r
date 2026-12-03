@@ -102,38 +102,105 @@ pub fn default_php_ini() -> std::collections::BTreeMap<String, String> {
         .iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
 }
 
-pub fn default_home() -> PathBuf {
-    if let Ok(h) = std::env::var("WAGONR_HOME") {
-        return PathBuf::from(h);
-    }
-    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
-        if portable_dir(&dir) { return dir; }
-    }
-    legacy_home()
+/// Where Home came from (shown in Settings > General).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HomeSource {
+    /// WAGONR_HOME environment variable.
+    Env,
+    /// `portable.flag` next to the exe: Home = the exe folder.
+    Portable,
+    /// The pointer file `%APPDATA%\dev.leotrinh.wagonr\home.json` (the one source of truth).
+    Pointer,
+    /// Nothing chosen yet: the first run asks the user.
+    Unset,
 }
 
-/// The pre-0.1.1 home (and the home when installed in a system folder).
+/// The single source of truth for Home: `%APPDATA%\dev.leotrinh.wagonr\home.json`.
+/// Same for the installed app, a bare exe and a Microsoft Store (MSIX) build
+/// (where AppData is redirected per package and the install folder is read-only).
+pub fn pointer_file() -> PathBuf {
+    dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("dev.leotrinh.wagonr").join("home.json")
+}
+
+pub fn read_pointer() -> Option<PathBuf> {
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(pointer_file()).ok()?).ok()?;
+    let p = PathBuf::from(v["home"].as_str()?);
+    p.is_absolute().then_some(p)
+}
+
+pub fn write_pointer(home: &Path) -> anyhow::Result<()> {
+    let f = pointer_file();
+    std::fs::create_dir_all(f.parent().unwrap())?;
+    std::fs::write(&f, serde_json::to_vec_pretty(&serde_json::json!({ "home": home.to_string_lossy() }))?)?;
+    Ok(())
+}
+
+fn exe_dir() -> Option<PathBuf> {
+    std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf))
+}
+
+/// Install folder the NSIS installer recorded (HKCU\Software\Leo\Wagon R, default value).
+fn installer_dir() -> Option<PathBuf> {
+    let mut cmd = std::process::Command::new("reg");
+    cmd.args(["query", r"HKCU\Software\Leo\Wagon R", "/ve"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output().ok()?;
+    let s = String::from_utf8_lossy(&out.stdout);
+    let line = s.lines().find(|l| l.contains("REG_SZ"))?;
+    let p = PathBuf::from(line.split("REG_SZ").nth(1)?.trim());
+    p.is_dir().then_some(p)
+}
+
+/// Resolves Home. Order: WAGONR_HOME > portable.flag next to the exe > pointer file.
+/// Without a pointer, an existing Home is adopted once and written to the pointer
+/// (the folder the installer used when it holds Wagon R data, else the pre-0.2 default
+/// %USERPROFILE%\WagonR when it holds data). Otherwise Home is Unset and the UI asks;
+/// until then a temporary folder is used so nothing is created in the user's folders.
+pub fn resolve_home() -> (PathBuf, HomeSource) {
+    if let Ok(h) = std::env::var("WAGONR_HOME") {
+        return (PathBuf::from(h), HomeSource::Env);
+    }
+    if let Some(d) = exe_dir() {
+        if d.join("portable.flag").exists() { return (d, HomeSource::Portable); }
+    }
+    if let Some(p) = read_pointer() { return (p, HomeSource::Pointer); }
+    let found = installer_dir().filter(|d| Settings::file(d).exists())
+        .or_else(|| Some(legacy_home()).filter(|d| Settings::file(d).exists()));
+    if let Some(d) = found {
+        if write_pointer(&d).is_ok() { return (d, HomeSource::Pointer); }
+    }
+    (std::env::temp_dir().join("wagonr-first-run"), HomeSource::Unset)
+}
+
+pub fn default_home() -> PathBuf { resolve_home().0 }
+
+/// A sensible first-run suggestion: the install folder when it is the user's own
+/// (e.g. D:\WagonR), else %USERPROFILE%\WagonR.
+pub fn suggested_home() -> PathBuf {
+    installer_dir().or_else(exe_dir).filter(|d| user_dir(d)).unwrap_or_else(legacy_home)
+}
+
+/// The pre-0.2 default Home.
 pub fn legacy_home() -> PathBuf {
     dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join("WagonR")
 }
 
-/// Data lives next to the app (like a portable stack) when the user installed it in
-/// a folder of their own, e.g. D:\DevSpaces\WagonR. Not for the default per-user
-/// install (%LOCALAPPDATA%), Program Files or a cargo build folder.
-pub fn portable_dir(dir: &Path) -> bool {
+/// A folder of the user's own (not %LOCALAPPDATA%, Program Files, Windows or a build folder).
+pub fn user_dir(dir: &Path) -> bool {
     let d = dir.to_string_lossy().to_lowercase().replace('/', "\\");
-    if d.contains("\\target\\") { return false; }
+    if d.contains("\\target\\") || d.contains("\\windowsapps\\") { return false; }
     for var in ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "windir"] {
         if let Ok(v) = std::env::var(var) {
             let v = v.to_lowercase();
             if !v.is_empty() && d.starts_with(&v) { return false; }
         }
     }
-    // must be writable
-    let probe = dir.join(".wagonr-write-test");
-    let ok = std::fs::write(&probe, b"").is_ok();
-    let _ = std::fs::remove_file(&probe);
-    ok
+    true
 }
 
 impl Settings {
@@ -202,5 +269,16 @@ mod tests {
     #[test]
     fn fwd_slashes() {
         assert_eq!(fwd(Path::new(r"C:\a\b")), "C:/a/b");
+    }
+}
+
+#[cfg(test)]
+mod home_tests {
+    use super::*;
+    #[test]
+    fn user_dirs() {
+        assert!(user_dir(Path::new(r"D:\WagonR")));
+        assert!(!user_dir(Path::new(r"D:\src\wagon-r\src-tauri\target\release")));
+        assert!(!user_dir(Path::new(r"C:\Program Files\WindowsApps\x")));
     }
 }

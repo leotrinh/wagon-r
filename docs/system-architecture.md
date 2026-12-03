@@ -38,16 +38,19 @@ flowchart LR
   Ext --> Net
 ```
 
-## Home folder
+## Home folder (one source of truth)
 
-`config::default_home()` resolves, in order:
+`config::resolve_home()`:
 
-1. `WAGONR_HOME` environment variable.
-2. The exe folder, when `portable_dir()` accepts it (not under `%LOCALAPPDATA%`, Program Files or `%windir%`, not a cargo `target` folder, writable). Installing to `D:\WagonR` therefore keeps everything there.
-3. `legacy_home()` = `%USERPROFILE%\WagonR`.
+1. `WAGONR_HOME` environment variable (dev/tests).
+2. `portable.flag` next to `wagon-r.exe` → Home = the exe folder (explicit portable mode).
+3. The pointer file `%APPDATA%\dev.leotrinh.wagonr\home.json` (`{"home": "D:\\WagonR"}`) — the single source of truth, used the same way by the installed app, a bare exe and a future MSIX build (AppData is per-package there; install dirs are read-only).
+4. No pointer yet: adopt an existing Home once and write the pointer — the installer's folder (`HKCU\Software\Leo\Wagon R`) when it holds `wagon-r.json`, else the pre-0.2 `%USERPROFILE%\WagonR` when it holds data.
+5. Otherwise Home is **unset**: the first run asks for a folder (suggestion: the install folder when it is the user's own, else `%USERPROFILE%\WagonR`). Nothing is created in user folders before that.
 
-Layout: `bin\<kind>\<version>`, `etc\` (generated + user override configs), `www\`, `data\`, `logs\`, `tmp\`, `wagon-r.json`. The UI offers **Move data here** when an old `%USERPROFILE%\WagonR` exists and the current home is empty (copy, then rename the old folder to `WagonR.moved`).
+Settings → General → **Home folder** changes it: *Move data here* (copy, keep the old folder) or *Switch to this folder* (use as is). Both stop services and rewrite the pointer. Program Files, AppData, WindowsApps and build folders are refused.
 
+Layout: `bin\<kind>\<version>`, `etc\`, `www\`, `data\`, `logs\`, `tmp\`, `wagon-r.json`.
 ## Services
 
 - `services.rs` renders configs from `Settings` on every start (`httpd.conf`, `nginx.conf`, `php.ini`, `my.ini`), then spawns the process hidden (`CREATE_NO_WINDOW`) and tracks its PID.

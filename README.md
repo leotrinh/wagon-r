@@ -70,7 +70,7 @@ MySQL: `127.0.0.1:3306`, user `root`, empty password (local only).
 ### Folder layout
 
 ```
-<install folder>\           (e.g. D:\WagonR; %USERPROFILE%\WagonR for a default per-user install; WAGONR_HOME overrides)
+<Home>\                     chosen once (installer folder or first-run prompt), saved in %APPDATA%\dev.leotrinh.wagonr\home.json; change in Settings → General
 ├─ bin\<service>\<version>\   server binaries
 ├─ etc\                       generated configs (httpd.conf, nginx.conf, php.ini, my.ini, ssl)
 ├─ www\                       your sites

@@ -25,6 +25,7 @@ use tauri::{Emitter, Manager as _, State};
 pub struct App {
     settings: Mutex<Settings>,
     manager: Mutex<services::Manager>,
+    home_source: Mutex<config::HomeSource>,
 }
 
 type R<T> = Result<T, String>;
@@ -46,6 +47,9 @@ struct Snapshot {
     sites: Vec<vhost::Site>,
     /// Data found in the old default home that can be moved here.
     legacy: Option<String>,
+    home_source: config::HomeSource,
+    suggested_home: String,
+    pointer_file: String,
 }
 
 #[tauri::command]
@@ -59,6 +63,9 @@ async fn snapshot(app: State<'_, App>) -> R<Snapshot> {
         installs: discovery::scan(&s),
         sites: vhost::scan(&s),
         legacy: legacy_data(&s).map(|p| p.display().to_string()),
+        home_source: *app.home_source.lock().unwrap(),
+        suggested_home: config::suggested_home().display().to_string(),
+        pointer_file: config::pointer_file().display().to_string(),
         settings: s,
     })
 }
@@ -335,6 +342,43 @@ async fn site_unshare(app: tauri::AppHandle, site: String) -> R<()> {
     tauri::async_runtime::spawn_blocking(move || tunnel::unshare(&s, &site)).await.map_err(e)
 }
 
+/// Choose (or change) Home. mode "use": point to that folder as it is (existing
+/// Wagon R data there is kept, an empty folder starts fresh). mode "move": copy the
+/// current Home into it first. The old folder is never deleted.
+#[tauri::command]
+async fn set_home(app: tauri::AppHandle, path: String, mode: String) -> R<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let new = std::path::PathBuf::from(path.trim());
+        if !new.is_absolute() { return Err("choose a full path, e.g. D:\\WagonR".to_string()); }
+        if !config::user_dir(&new) { return Err("pick a folder of your own (not Program Files, AppData or Windows)".into()); }
+        let st = app.state::<App>();
+        let s = st.settings.lock().unwrap().clone();
+        let unset = *st.home_source.lock().unwrap() == config::HomeSource::Unset;
+        st.manager.lock().unwrap().stop_all(&s);
+        sites::stop_db_manager();
+        tunnel::stop_all();
+        std::fs::create_dir_all(&new).map_err(e)?;
+        if mode == "move" && !unset && new != s.home {
+            if new.starts_with(&s.home) { return Err("the new folder is inside the current Home".into()); }
+            let mut done = 0u64;
+            dbimport::copy_dir(&s.home, &new, &mut done, &|_| {}).map_err(e)?;
+        }
+        config::write_pointer(&new).map_err(e)?;
+        let mut ns = Settings::load(&new).map_err(e)?;
+        if unset && !Settings::file(&new).exists() { ns.theme = s.theme.clone(); ns.lang = s.lang.clone(); }
+        if ns.www.as_ref().map(|w| w.starts_with(&s.home)).unwrap_or(false) { ns.www = None; }
+        ns.ensure_layout().map_err(e)?;
+        ns.save().map_err(e)?;
+        *st.settings.lock().unwrap() = ns;
+        *st.home_source.lock().unwrap() = config::HomeSource::Pointer;
+        if unset { let _ = std::fs::remove_dir_all(&s.home); }
+        let _ = app.emit("services-changed", ());
+        Ok(new.display().to_string())
+    })
+    .await
+    .map_err(e)?
+}
+
 #[tauri::command]
 async fn list_dbs(app: tauri::AppHandle) -> R<Vec<String>> {
     let s = app.state::<App>().settings.lock().unwrap().clone();
@@ -589,17 +633,18 @@ fn start_all_inner(s: &Settings, m: &mut services::Manager) -> Vec<String> {
 }
 
 pub fn run() {
-    let settings = Settings::load(&config::default_home()).expect("cannot create Wagon R home");
+    let (home, source) = config::resolve_home();
+    let settings = Settings::load(&home).expect("cannot create Wagon R home");
     let minimized = std::env::args().any(|a| a == "--minimized");
     tauri::Builder::default()
         // one Wagon R at a time: a second launch just brings the running one to front
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
-        .manage(App { settings: Mutex::new(settings), manager: Mutex::new(services::Manager::default()) })
+        .manage(App { settings: Mutex::new(settings), manager: Mutex::new(services::Manager::default()), home_source: Mutex::new(source) })
         .invoke_handler(tauri::generate_handler![
             snapshot, service, start_all, stop_all, set_version, save_settings, port_check, reload_sites,
             sync_hosts, log_list, log_tail, log_clear, catalog, download, open_path, config_test,
             install_missing, missing, ssl_status, ssl_enable, ssl_disable, autostart_get, autostart_set,
-            import_inspect, import_run, create_site, list_dbs, open_db, move_legacy, kill_pid, reset_reserved_ports, reveal_path, list_listeners, tunnel_status, tunnel_verify, site_share, site_unshare, php_exts, php_ext_set, php_ext_install, conf_get, conf_save
+            import_inspect, import_run, create_site, list_dbs, open_db, move_legacy, set_home, kill_pid, reset_reserved_ports, reveal_path, list_listeners, tunnel_status, tunnel_verify, site_share, site_unshare, php_exts, php_ext_set, php_ext_install, conf_get, conf_save
         ])
         .setup(move |app| {
             build_tray(app)?;
