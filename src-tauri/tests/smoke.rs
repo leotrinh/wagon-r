@@ -171,3 +171,19 @@ fn c_import_real_data() {
     assert_eq!(snap(&src), before, "source folder changed!");
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// Real template downloads: WordPress zip + Laravel via Composer, into the smoke home.
+#[test]
+#[ignore]
+fn d_create_sites() {
+    let home = std::path::PathBuf::from(std::env::var("WAGONR_SMOKE_HOME").expect("WAGONR_SMOKE_HOME"));
+    let s = wagon_r_lib::config::Settings::load(&home).unwrap();
+    for (n, stack, probe) in [("wp-smoke", "wordpress", "wp-config-sample.php"), ("lv-smoke", "laravel", "artisan")] {
+        let _ = std::fs::remove_dir_all(s.www().join(n));
+        let req = wagon_r_lib::sites::NewSite { name: n.into(), stack: stack.into(), database: false };
+        let d = wagon_r_lib::sites::create(&s, &req, |m| println!("  {m}")).unwrap();
+        assert!(s.www().join(n).join(probe).exists(), "{stack} missing {probe}");
+        println!("{stack} ok -> {d}");
+        let _ = std::fs::remove_dir_all(s.www().join(n));
+    }
+}

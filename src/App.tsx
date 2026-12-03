@@ -183,14 +183,17 @@ function ServiceRow({ s, snap, busy, run }: { s: Status; snap: Snapshot; busy: b
 
 function Sites({ snap, busy, run }: { snap: Snapshot; busy: Record<string, boolean>; run: Run }) {
   const port = snap.settings.ports.http;
+  const [creating, setCreating] = useState(false);
   return (
     <>
+      {creating && <NewSite snap={snap} run={run} onClose={() => setCreating(false)} />}
       <div className="head">
         <div><h1>{t("Sites")}</h1><p>{t("Every folder in")} <span className="mono">{snap.www}</span> becomes <span className="mono">name.{snap.settings.tld}</span></p></div>
         <div className="row">
+          <button className="btn primary" onClick={() => setCreating(true)}>+ {t("New site")}</button>
           <button className="btn" onClick={() => invoke("open_path", { path: snap.www })}>{t("Open www")}</button>
           <button className="btn" disabled={busy.reload} onClick={() => run("reload", () => invoke("reload_sites"), t("Virtual hosts reloaded"))}>{t("Reload vhosts")}</button>
-          <button className="btn primary" disabled={busy.hosts} onClick={() => run("hosts", async () => {
+          <button className="btn" disabled={busy.hosts} onClick={() => run("hosts", async () => {
             const changed = await invoke<boolean>("sync_hosts");
             if (!changed) return;
           }, "hosts file is in sync")}>{t("Sync hosts (admin)")}</button>
@@ -504,7 +507,7 @@ function About({ onClose }: { onClose: () => void }) {
           <div style={{ fontSize: 20, fontWeight: 700 }}>Wagon R</div>
           <div className="muted" style={{ fontSize: 13 }}>{t("Version")} 0.1.0</div>
           <div>{t("A fast, self-contained local web stack for Windows.")}</div>
-          <div className="muted" style={{ fontSize: 13 }}>Made with <span style={{ color: "var(--err)" }}>❤️</span> by <A url={STORE}>Leo</A> · <A url={STORE}>store.tinhtd.info</A></div>
+          <div className="muted" style={{ fontSize: 13 }}>Made with <span style={{ color: "var(--err)" }}>❤️</span> by Leo</div>
           <div className="row" style={{ justifyContent: "center", marginTop: 6 }}>
             <button className="dbtn bmc" onClick={() => open(COFFEE)}>☕ {t("Buy me a coffee")}</button>
             <button className="dbtn momo" onClick={() => open(MOMO)}><span className="mm">mo<br />mo</span>{t("Buy Leo a coffee (MoMo)")}</button>
@@ -520,6 +523,78 @@ function About({ onClose }: { onClose: () => void }) {
           </div>
         </div>
       </div>
+    </div>
+  );
+}
+
+const STACKS = [
+  { id: "php", name: "PHP", desc: "Blank PHP site with index.php" },
+  { id: "html", name: "HTML", desc: "Static site with index.html" },
+  { id: "wordpress", name: "WordPress", desc: "Latest WordPress from wordpress.org" },
+  { id: "laravel", name: "Laravel", desc: "composer create-project laravel/laravel" },
+];
+
+function NewSite({ snap, run, onClose }: { snap: Snapshot; run: Run; onClose: () => void }) {
+  const [name, setName] = useState("");
+  const [stack, setStack] = useState("php");
+  const [db, setDb] = useState(false);
+  const [hosts, setHosts] = useState(true);
+  const [step, setStep] = useState<string | null>(null);
+  const slug = name.trim().toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "");
+  const taken = snap.sites.some((x) => x.name === slug);
+  const mysqlUp = snap.services.some((x) => x.kind === "mysql" && x.state === "running");
+  useEffect(() => { const un = listen<string>("site-step", (ev) => setStep(ev.payload)); return () => { un.then((f) => f()); }; }, []);
+  useEffect(() => { setDb(stack === "wordpress" && mysqlUp); }, [stack, mysqlUp]);
+  const submit = async () => {
+    setStep(t("Creating…"));
+    await run("newsite", async () => {
+      const domain = await invoke<string>("create_site", { site: { name: slug, stack, database: db } });
+      if (hosts) await invoke("sync_hosts").catch(() => {});
+      onClose();
+      invoke("open_path", { path: `http://${domain}${snap.settings.ports.http === 80 ? "" : ":" + snap.settings.ports.http}` }).catch(() => {});
+    }, t("Site created"));
+    setStep(null);
+  };
+  const busy = step !== null;
+  return (
+    <div className="modal-bg" onClick={busy ? undefined : onClose}>
+      <form className="modal" role="dialog" aria-modal="true" aria-labelledby="ns-title" onClick={(e) => e.stopPropagation()}
+        onSubmit={(e) => { e.preventDefault(); if (slug && !taken && !busy) submit(); }}>
+        <div className="modal-head">
+          <span id="ns-title">{t("New site")}</span>
+          <button type="button" className="btn sm" style={{ border: 0 }} aria-label={t("Close")} disabled={busy} onClick={onClose}>✕</button>
+        </div>
+        <div style={{ padding: "16px 18px", display: "grid", gap: 14 }}>
+          <label className="field">
+            <span>{t("Name")}</span>
+            <input type="text" autoFocus placeholder="my-blog" value={name} disabled={busy} onChange={(e) => setName(e.target.value)} />
+            <span className="muted mono" style={{ fontSize: 12 }}>
+              {slug ? <>http://{slug}.{snap.settings.tld} · {snap.www}\{slug}</> : t("Lowercase letters, digits and dashes")}
+              {taken && <span style={{ color: "var(--err)" }}> · {t("already exists")}</span>}
+            </span>
+          </label>
+          <div className="field">
+            <span>{t("Stack")}</span>
+            <div className="stacks">
+              {STACKS.map((x) => (
+                <button type="button" key={x.id} disabled={busy} className={`stack ${stack === x.id ? "on" : ""}`} aria-pressed={stack === x.id} onClick={() => setStack(x.id)}>
+                  <b>{x.name}</b><span className="muted">{t(x.desc)}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+          <label className="check"><input type="checkbox" checked={db} disabled={busy || !mysqlUp} onChange={(e) => setDb(e.target.checked)} />
+            {t("Create database")} <span className="mono muted">{slug ? slug.replace(/-/g, "_") : ""}</span>
+            {!mysqlUp && <span className="muted"> ({t("start MySQL first")})</span>}</label>
+          <label className="check"><input type="checkbox" checked={hosts} disabled={busy} onChange={(e) => setHosts(e.target.checked)} />
+            {t("Add to hosts file (asks for admin)")}</label>
+          {step && <div className="muted" role="status">⏳ {step}</div>}
+          <div className="row" style={{ justifyContent: "flex-end" }}>
+            <button type="button" className="btn" disabled={busy} onClick={onClose}>{t("Cancel")}</button>
+            <button type="submit" className="btn primary" disabled={!slug || taken || busy}>{busy ? t("Creating…") : t("Create")}</button>
+          </div>
+        </div>
+      </form>
     </div>
   );
 }

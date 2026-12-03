@@ -116,7 +116,16 @@ a.domain:hover { color: var(--accent-hi); text-decoration: underline; }
 
 .dbtn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 9px 14px; border-radius: 10px; border: 0; font-weight: 700; cursor: pointer; transition: filter .15s, transform .15s; }
 .dbtn:hover { filter: brightness(1.06); transform: translateY(-1px); }
-.dbtn.bmc { background: #ffdd00; color: #b91c1c; box-shadow: inset 0 0 0 2px #dc2626; }
+.dbtn.bmc { background: #ffdd00; color: #b91c1c; }
 .dbtn.momo { background: #a50064; color: #fff; }
 .dbtn.momo .mm { display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: 5px; border: 1.5px solid rgba(255,255,255,.85); font-size: 7.5px; line-height: .95; font-weight: 800; letter-spacing: -.02em; }
 @media (prefers-reduced-motion: reduce) { .dbtn:hover { transform: none; } }
+.field { display: grid; gap: 6px; }
+.field > span:first-child { font-weight: 600; font-size: 13px; }
+.check { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; cursor: pointer; }
+.stacks { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr)); gap: 8px; }
+.stack { display: grid; gap: 2px; text-align: left; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg); cursor: pointer; font-size: 12px; }
+.stack b { font-size: 14px; }
+.stack.on { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); background: color-mix(in srgb, var(--accent) 8%, var(--bg)); }
+.stack:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.modal { max-height: calc(100vh - 32px); overflow: auto; }

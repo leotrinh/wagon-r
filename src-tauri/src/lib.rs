@@ -8,6 +8,7 @@ pub mod downloader;
 pub mod logs;
 pub mod ports;
 pub mod services;
+pub mod sites;
 pub mod ssl;
 pub mod vhost;
 
@@ -145,6 +146,23 @@ async fn reload_sites(app: tauri::AppHandle) -> R<usize> {
             if m.is_running(k) { m.restart(&s, k).map_err(e)?; }
         }
         Ok(vhost::scan(&s).len())
+    })
+    .await
+    .map_err(e)?
+}
+
+#[tauri::command]
+async fn create_site(app: tauri::AppHandle, site: sites::NewSite) -> R<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<App>();
+        let s = st.settings.lock().unwrap().clone();
+        let a2 = app.clone();
+        let domain = sites::create(&s, &site, |m| { let _ = a2.emit("site-step", m.to_string()); }).map_err(e)?;
+        let mut m = st.manager.lock().unwrap();
+        for k in [Kind::Apache, Kind::Nginx] {
+            if m.is_running(k) { m.restart(&s, k).map_err(e)?; }
+        }
+        Ok(domain)
     })
     .await
     .map_err(e)?
@@ -381,7 +399,7 @@ pub fn run() {
             snapshot, service, start_all, stop_all, set_version, save_settings, port_check, reload_sites,
             sync_hosts, log_list, log_tail, log_clear, catalog, download, open_path, config_test,
             install_missing, missing, ssl_status, ssl_enable, ssl_disable, autostart_get, autostart_set,
-            import_inspect, import_run
+            import_inspect, import_run, create_site
         ])
         .setup(move |app| {
             build_tray(app)?;
