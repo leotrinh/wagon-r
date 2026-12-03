@@ -39,9 +39,13 @@ A free, open-source local web development stack for Windows — Apache, Nginx, P
 | 🚀 **Install stack** | First run downloads Apache, PHP, MySQL, Nginx, Redis and Mailpit from their official sources |
 | ▶️ **Start / Stop / Restart** | Per service, plus **Start All / Stop All** — from the window or the tray icon |
 | 🐘 **PHP version switch** | PHP runs as FastCGI shared by Apache and Nginx; switching restarts only PHP |
+| 🧩 **PHP extensions** | Toggle bundled extensions; find & install ionCube, Xdebug, MongoDB, Redis, APCu… built for your PHP version (PECL, xdebug.org, ioncube.com) |
+| ⚙️ **Config like Laragon** | Edit your own `php.ini` / Apache / Nginx / MySQL overrides (never overwritten) + php.ini quick settings |
+| ➕ **New site** | PHP, HTML, WordPress or Laravel in one step, optional database; open folder / open DB (Adminer) per site |
+| ☁️ **Cloudflare Tunnel** | Share any site on the internet: instant `trycloudflare.com` URL, or `<site>.<your-domain>` with your tunnel token |
 | 🌐 **Auto virtual hosts** | Every folder in `www/` becomes `<folder>.test` (serves `public/` for Laravel/Symfony); one-click `hosts` sync |
 | 🔒 **HTTPS** | mkcert certificates from Wagon R's own local CA |
-| ⚠️ **Port conflict detection** | Shows which process (name + PID) holds a port before starting |
+| 🔌 **Port conflicts** | Shows the program, PID and exe path holding a port; open its folder or end it (with confirmation); detects Windows-reserved port ranges. **Tools → Ports** lists every listening port |
 | 📜 **Log viewer** | Live tail of Apache, Nginx, PHP, MySQL logs |
 | ✉️ **Mailpit** | PHP `mail()` lands in Mailpit (web UI on `:8025`) |
 | 🗄️ **Import MySQL data** | Copy a data folder from another local stack; the original is only read |
@@ -58,7 +62,7 @@ Download `Wagon R_x.y.z_x64-setup.exe` from [Releases](https://github.com/leotri
 
 1. Open Wagon R → **Install stack**.
 2. Press **Start All**.
-3. Create a folder in `%USERPROFILE%\WagonR\www`, e.g. `blog`, press **Reload vhosts** and **Sync hosts**.
+3. Press **+ New site** in **Sites** (or create a folder in `<home>\www`, e.g. `blog`, then **Reload vhosts** and **Sync hosts**).
 4. Open `http://blog.test`. Optional: **Tools → Enable HTTPS** for `https://blog.test`.
 
 MySQL: `127.0.0.1:3306`, user `root`, empty password (local only).
@@ -66,7 +70,7 @@ MySQL: `127.0.0.1:3306`, user `root`, empty password (local only).
 ### Folder layout
 
 ```
-%USERPROFILE%\WagonR          (override with WAGONR_HOME)
+<install folder>\           (e.g. D:\WagonR; %USERPROFILE%\WagonR for a default per-user install; WAGONR_HOME overrides)
 ├─ bin\<service>\<version>\   server binaries
 ├─ etc\                       generated configs (httpd.conf, nginx.conf, php.ini, my.ini, ssl)
 ├─ www\                       your sites
@@ -86,7 +90,9 @@ MySQL: `127.0.0.1:3306`, user `root`, empty password (local only).
 | Redis | 6379 |
 | Mailpit SMTP / UI | 1025 / 8025 |
 
-All ports are editable in **Settings**.
+All ports are editable in **Settings → Ports**.
+
+More: [docs/](docs/) (architecture, codebase summary, roadmap, deployment).
 
 ## Development
 
@@ -114,8 +120,9 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the project layout and guidelines.
 - [ ] Signed releases + auto-update
 - [ ] Node.js / Python version manager
 - [ ] PostgreSQL, MongoDB
-- [ ] Quick app templates (Laravel, WordPress)
-- [ ] Database browser
+- [x] Quick app templates (Laravel, WordPress)
+- [x] Database browser (Adminer)
+- [x] Cloudflare Tunnel sharing
 
 Ideas welcome in [Issues](https://github.com/leotrinh/wagon-r/issues).
 
