@@ -16,7 +16,7 @@ interface Settings {
   versions: Record<Kind, string | null>; start_all: string[]; theme: string;
   ssl: boolean; start_all_on_launch: boolean; close_to_tray: boolean; lang: string;
 }
-interface Snapshot { settings: Settings; home: string; www: string; services: Status[]; installs: Install[]; sites: Site[] }
+interface Snapshot { settings: Settings; home: string; www: string; services: Status[]; installs: Install[]; sites: Site[]; legacy?: string | null }
 interface Entry { kind: Kind; version: string; url: string; note?: string }
 
 const LABEL: Record<Kind, string> = { apache: "Apache", nginx: "Nginx", php: "PHP (FastCGI)", mysql: "MySQL", redis: "Redis", mailpit: "Mailpit" };
@@ -38,6 +38,7 @@ const ICONS: Record<Tab, string> = {
 export default function App() {
   const [tab, setTab] = useState<Tab>("services");
   const [about, setAbout] = useState(false);
+  useEffect(() => { const un = listen("show-about", () => setAbout(true)); return () => { un.then((f) => f()); }; }, []);
   const [snap, setSnap] = useState<Snapshot | null>(null);
   const [busy, setBusy] = useState<Record<string, boolean>>({});
   const [toast, setToast] = useState<{ text: string; ok?: boolean } | null>(null);
@@ -131,6 +132,13 @@ function Services({ snap, busy, anyBusy, run }: { snap: Snapshot; busy: Record<s
           <button className="btn primary" disabled={anyBusy} onClick={startAll}>{busy.all ? t("Starting…") : t("Start All")}</button>
         </div>
       </div>
+      {snap.legacy && (
+        <div className="card" style={{ padding: "12px 16px", display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap", borderColor: "var(--warn)" }}>
+          <div style={{ flex: "1 1 260px" }}>{t("Found Wagon R data in")} <span className="mono">{snap.legacy}</span>. {t("Move it to")} <span className="mono">{snap.home}</span>?
+            <div className="muted" style={{ fontSize: 12 }}>{t("Services stop while copying. The old folder is kept as WagonR.moved.")}</div></div>
+          <button className="btn primary" disabled={busy.legacy} onClick={() => run("legacy", () => invoke("move_legacy"), t("Data moved"))}>{busy.legacy ? t("Copying…") : t("Move data here")}</button>
+        </div>
+      )}
       <InstallBanner busy={busy} run={run} snap={snap} />
       <div className="kpis">
         <div className="card kpi"><div className="v">{running}/{snap.services.filter((s) => s.state !== "missing").length}</div><div className="l">running</div></div>

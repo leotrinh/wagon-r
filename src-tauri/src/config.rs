@@ -91,7 +91,34 @@ pub fn default_home() -> PathBuf {
     if let Ok(h) = std::env::var("WAGONR_HOME") {
         return PathBuf::from(h);
     }
+    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
+        if portable_dir(&dir) { return dir; }
+    }
+    legacy_home()
+}
+
+/// The pre-0.1.1 home (and the home when installed in a system folder).
+pub fn legacy_home() -> PathBuf {
     dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join("WagonR")
+}
+
+/// Data lives next to the app (like a portable stack) when the user installed it in
+/// a folder of their own, e.g. D:\DevSpaces\WagonR. Not for the default per-user
+/// install (%LOCALAPPDATA%), Program Files or a cargo build folder.
+pub fn portable_dir(dir: &Path) -> bool {
+    let d = dir.to_string_lossy().to_lowercase().replace('/', "\\");
+    if d.contains("\\target\\") { return false; }
+    for var in ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "windir"] {
+        if let Ok(v) = std::env::var(var) {
+            let v = v.to_lowercase();
+            if !v.is_empty() && d.starts_with(&v) { return false; }
+        }
+    }
+    // must be writable
+    let probe = dir.join(".wagonr-write-test");
+    let ok = std::fs::write(&probe, b"").is_ok();
+    let _ = std::fs::remove_file(&probe);
+    ok
 }
 
 impl Settings {

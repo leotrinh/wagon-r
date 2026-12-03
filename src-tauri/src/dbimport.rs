@@ -83,7 +83,7 @@ fn ensure_not_in_use(src: &Path) -> anyhow::Result<()> {
 #[cfg(not(windows))]
 fn ensure_not_in_use(_: &Path) -> anyhow::Result<()> { Ok(()) }
 
-fn copy_dir(from: &Path, to: &Path, done: &mut u64, progress: &dyn Fn(u64)) -> anyhow::Result<()> {
+pub fn copy_dir(from: &Path, to: &Path, done: &mut u64, progress: &dyn Fn(u64)) -> anyhow::Result<()> {
     std::fs::create_dir_all(to)?;
     for e in std::fs::read_dir(from)?.flatten() {
         let p = e.path();

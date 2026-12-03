@@ -42,6 +42,8 @@ struct Snapshot {
     services: Vec<services::Status>,
     installs: Vec<discovery::Install>,
     sites: Vec<vhost::Site>,
+    /// Data found in the old default home that can be moved here.
+    legacy: Option<String>,
 }
 
 #[tauri::command]
@@ -54,6 +56,7 @@ async fn snapshot(app: State<'_, App>) -> R<Snapshot> {
         services: Kind::ALL.iter().map(|k| m.status(&s, *k)).collect(),
         installs: discovery::scan(&s),
         sites: vhost::scan(&s),
+        legacy: legacy_data(&s).map(|p| p.display().to_string()),
         settings: s,
     })
 }
@@ -151,6 +154,37 @@ async fn reload_sites(app: tauri::AppHandle) -> R<usize> {
     .map_err(e)?
 }
 
+fn legacy_data(s: &Settings) -> Option<std::path::PathBuf> {
+    let old = config::legacy_home();
+    let fresh = !s.bin().read_dir().map(|mut d| d.next().is_some()).unwrap_or(false);
+    (old != s.home && fresh && Settings::file(&old).exists()).then_some(old)
+}
+
+/// Move the data of the old home (C:\Users\<you>\WagonR) into the current home.
+/// The old folder is kept, renamed to WagonR.moved.
+#[tauri::command]
+async fn move_legacy(app: tauri::AppHandle) -> R<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<App>();
+        let s = st.settings.lock().unwrap().clone();
+        let old = legacy_data(&s).ok_or("nothing to move")?;
+        st.manager.lock().unwrap().stop_all(&s);
+        let mut done = 0u64;
+        dbimport::copy_dir(&old, &s.home, &mut done, &|_| {}).map_err(e)?;
+        let mut moved = old.clone().into_os_string();
+        moved.push(".moved");
+        let moved = std::path::PathBuf::from(moved);
+        let renamed = std::fs::rename(&old, &moved).is_ok();
+        let mut ns = Settings::load(&s.home).map_err(e)?;
+        if ns.www.as_ref().map(|w| w.starts_with(&old)).unwrap_or(false) { ns.www = None; }
+        ns.save().map_err(e)?;
+        *st.settings.lock().unwrap() = ns;
+        let _ = app.emit("services-changed", ());
+        Ok(if renamed { moved.display().to_string() } else { old.display().to_string() })
+    })
+    .await
+    .map_err(e)?
+}
 #[tauri::command]
 async fn list_dbs(app: tauri::AppHandle) -> R<Vec<String>> {
     let s = app.state::<App>().settings.lock().unwrap().clone();
@@ -365,9 +399,10 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     let start = MenuItem::with_id(app, "start_all", "Start All", true, None::<&str>)?;
     let stop = MenuItem::with_id(app, "stop_all", "Stop All", true, None::<&str>)?;
     let www = MenuItem::with_id(app, "www", "Open www folder", true, None::<&str>)?;
+    let about = MenuItem::with_id(app, "about", "About Wagon R", true, None::<&str>)?;
     let quit_i = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(app, &[&show, &start, &stop, &sep, &www, &PredefinedMenuItem::separator(app)?, &quit_i])?;
+    let menu = Menu::with_items(app, &[&show, &start, &stop, &sep, &www, &PredefinedMenuItem::separator(app)?, &about, &quit_i])?;
     let mut b = TrayIconBuilder::with_id("main").tooltip("Wagon R - Local stack, zero drag").menu(&menu).show_menu_on_left_click(false);
     if let Some(icon) = app.default_window_icon() { b = b.icon(icon.clone()); }
     b.on_menu_event(|app, ev| match ev.id().as_ref() {
@@ -384,6 +419,7 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
             });
         }
         "www" => { let s = app.state::<App>().settings.lock().unwrap().www(); let _ = std::process::Command::new("explorer").arg(s).spawn(); }
+        "about" => { show_main(app); let _ = app.emit("show-about", ()); }
         "quit" => quit(app),
         _ => {}
     })
@@ -411,7 +447,7 @@ pub fn run() {
             snapshot, service, start_all, stop_all, set_version, save_settings, port_check, reload_sites,
             sync_hosts, log_list, log_tail, log_clear, catalog, download, open_path, config_test,
             install_missing, missing, ssl_status, ssl_enable, ssl_disable, autostart_get, autostart_set,
-            import_inspect, import_run, create_site, list_dbs, open_db
+            import_inspect, import_run, create_site, list_dbs, open_db, move_legacy
         ])
         .setup(move |app| {
             build_tray(app)?;
