@@ -331,7 +331,8 @@ impl Manager {
         let port = port_of(s, k);
         let info = ports::inspect(port);
         if !info.free {
-            bail!("port {port} is in use by {} (pid {})", info.process.as_deref().unwrap_or("?"), info.pid.map(|p| p.to_string()).unwrap_or("?".into()));
+            if let Some((a, b)) = info.reserved { bail!("port {port} is reserved by Windows (excluded range {a}-{b}); free it in Tools > Ports or pick another port"); }
+        bail!("port {port} is in use by {} (pid {})", info.process.as_deref().unwrap_or("?"), info.pid.map(|p| p.to_string()).unwrap_or("?".into()));
         }
         let exe = i.path.join(k.exe());
         let mut cmd = Command::new(&exe);

@@ -6,7 +6,7 @@ import { t, setLang, type Lang } from "./i18n";
 
 type Kind = "apache" | "nginx" | "php" | "mysql" | "redis" | "mailpit";
 type State = "stopped" | "running" | "error" | "missing";
-interface PortInfo { port: number; free: boolean; pid?: number; process?: string }
+interface PortInfo { port: number; free: boolean; pid?: number; process?: string; path?: string; reserved?: [number, number] }
 interface Status { kind: Kind; state: State; version?: string; port: number; pid?: number; message?: string; conflict?: PortInfo }
 interface Install { kind: Kind; version: string; path: string; source: string }
 interface Site { name: string; domain: string; root: string }
@@ -185,9 +185,7 @@ function ServiceRow({ s, snap, busy, run }: { s: Status; snap: Snapshot; busy: b
           <button className="btn sm" disabled={busy || s.state === "missing"} onClick={() => act("start")}>{t("Start")}</button>
         )}
       </div>
-      {s.conflict && s.state !== "running" && (
-        <div className="msg warn">Port {s.port} is taken by {s.conflict.process ?? "another process"}{s.conflict.pid ? ` (pid ${s.conflict.pid})` : ""} — change it in Settings.</div>
-      )}
+      {s.conflict && s.state !== "running" && <PortOwner info={s.conflict} run={run} />}
       {s.state === "error" && s.message && <div className="msg err">{s.message}</div>}
     </div>
   );
@@ -458,6 +456,7 @@ function Tools({ snap, busy, run }: { snap: Snapshot; busy: Record<string, boole
   );
   return (
     <>
+      <PortsPanel run={run} busy={busy} />
       <div className="head"><div><h1>{t("Tools")}</h1><p>{t("HTTPS, startup and database import")}</p></div></div>
 
       <div className="card">
@@ -842,6 +841,104 @@ function PhpMore({ snap, busy, run }: { snap: Snapshot; busy: Record<string, boo
           </button>
         );
       })}
+    </div>
+  );
+}
+function KillDialog({ info, onClose, run }: { info: PortInfo; onClose: () => void; run: Run }) {
+  const go = () => { onClose(); run("kill-" + info.pid, () => invoke("kill_pid", { pid: info.pid }), `${t("Ended")} ${info.process ?? "pid " + info.pid}`); };
+  return (
+    <div className="modal-bg" onClick={onClose}>
+      <div className="modal" role="alertdialog" aria-modal="true" aria-labelledby="kill-title" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-head"><span id="kill-title">{t("End this process?")}</span></div>
+        <div style={{ padding: "14px 18px", display: "grid", gap: 8 }}>
+          <div><b className="mono">{info.process ?? "?"}</b> <span className="muted">pid {info.pid} · {t("port")} {info.port}</span></div>
+          {info.path && <div className="mono muted" style={{ fontSize: 12, wordBreak: "break-all" }}>{info.path}</div>}
+          <div className="msg warn" style={{ margin: 0 }}>{t("Unsaved work in that program will be lost. Windows or another app may start it again.")}</div>
+        </div>
+        <div className="row" style={{ justifyContent: "flex-end", gap: 8, padding: "0 18px 16px" }}>
+          <button className="btn" autoFocus onClick={onClose}>{t("Cancel")}</button>
+          <button className="btn danger" onClick={go}>{t("End process")}</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function OwnerActions({ info, run, busy }: { info: PortInfo; run: Run; busy?: Record<string, boolean> }) {
+  const [ask, setAsk] = useState(false);
+  const sys = !info.pid || info.pid <= 4;
+  return (
+    <span className="row" style={{ gap: 6 }}>
+      {info.path && <button className="icon-btn" title={t("Open folder")} aria-label={t("Open folder")} onClick={() => invoke("reveal_path", { path: info.path })}>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M3 7h6l2 2h10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></svg></button>}
+      {!sys && <button className="btn sm danger" disabled={busy?.["kill-" + info.pid]} onClick={() => setAsk(true)}>{t("Kill")}</button>}
+      {ask && <KillDialog info={info} run={run} onClose={() => setAsk(false)} />}
+    </span>
+  );
+}
+
+function PortOwner({ info, run }: { info: PortInfo; run: Run }) {
+  if (info.reserved) return (
+    <div className="msg warn" style={{ display: "grid", gap: 6 }}>
+      <span>{t("Port")} {info.port} {t("is reserved by Windows (range")} {info.reserved[0]}-{info.reserved[1]}). {t("No program uses it: Hyper-V, WSL or Docker reserved it.")}</span>
+      <span className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+        <button className="btn sm" onClick={() => run("winnat", () => invoke("reset_reserved_ports"), t("Reserved ports released"))}>{t("Release reserved ports (admin)")}</button>
+        <span className="muted" style={{ fontSize: 12 }}>{t("or change the port in Settings")}</span>
+      </span>
+    </div>
+  );
+  return (
+    <div className="msg warn row" style={{ justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+      <span>{t("Port")} {info.port} {t("is taken by")} <b className="mono">{info.process ?? t("another process")}</b>{info.pid ? ` (pid ${info.pid})` : ""}
+        {info.path && <span className="mono muted" style={{ display: "block", fontSize: 11, wordBreak: "break-all" }}>{info.path}</span>}</span>
+      <OwnerActions info={info} run={run} />
+    </div>
+  );
+}
+
+function PortsPanel({ run, busy }: { run: Run; busy: Record<string, boolean> }) {
+  const [rows, setRows] = useState<PortInfo[] | null>(null);
+  const [q, setQ] = useState("");
+  const [one, setOne] = useState<PortInfo | null>(null);
+  const load = () => { setRows(null); invoke<PortInfo[]>("list_listeners").then(setRows).catch(() => setRows([])); };
+  useEffect(load, []);
+  useEffect(() => { const un = listen("services-changed", load); return () => { un.then((f) => f()); }; }, []);
+  const num = /^\d{1,5}$/.test(q.trim()) ? Number(q.trim()) : null;
+  const check = async () => { if (num) setOne(await invoke<PortInfo>("port_check", { port: num })); };
+  const ql = q.trim().toLowerCase();
+  const shown = (rows ?? []).filter((r) => !ql || String(r.port).includes(ql) || (r.process ?? "").toLowerCase().includes(ql) || String(r.pid) === ql);
+  return (
+    <div className="card">
+      <div className="card-head row" style={{ justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+        <b>{t("Ports in use")}</b>
+        <span className="row" style={{ gap: 6 }}>
+          <input type="search" placeholder={t("Port, program or pid")} value={q} style={{ width: 200 }}
+            onChange={(e) => { setQ(e.target.value); setOne(null); }} onKeyDown={(e) => e.key === "Enter" && check()} />
+          {num !== null && <button className="btn sm" onClick={check}>{t("Check")} :{num}</button>}
+          <button className="btn sm" onClick={load}>{t("Refresh")}</button>
+        </span>
+      </div>
+      {one && (one.free
+        ? <div className="msg" style={{ margin: "10px 16px" }}>{t("Port")} {one.port} {t("is free.")}</div>
+        : <div style={{ padding: "0 16px" }}><PortOwner info={one} run={run} /></div>)}
+      <div className="ui-table-wrap" style={{ maxHeight: 320, overflow: "auto" }}>
+        {rows === null ? <div className="empty">{t("Loading…")}</div> : (
+          <table className="ptable">
+            <thead><tr><th>{t("Port")}</th><th>{t("Program")}</th><th>PID</th><th></th></tr></thead>
+            <tbody>
+              {shown.map((r) => (
+                <tr key={r.port}>
+                  <td className="mono">{r.port}</td>
+                  <td><span className="mono">{r.process ?? "?"}</span>{r.path && <div className="muted mono" style={{ fontSize: 11, wordBreak: "break-all" }}>{r.path}</div>}</td>
+                  <td className="mono muted">{r.pid}</td>
+                  <td style={{ textAlign: "right" }}><OwnerActions info={r} run={run} busy={busy} /></td>
+                </tr>
+              ))}
+              {!shown.length && <tr><td colSpan={4} className="muted" style={{ padding: 14 }}>{t("Nothing listens on that.")}</td></tr>}
+            </tbody>
+          </table>
+        )}
+      </div>
     </div>
   );
 }

@@ -264,3 +264,28 @@ fn f_php_extensions_and_overrides() {
     assert!(my.contains("!include"));
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// Port owner lookup (name + exe path), reserved ranges, listing and kill.
+#[test]
+#[ignore]
+fn g_port_owner_and_kill() {
+    use wagon_r_lib::ports;
+    println!("3306: {:?}", ports::inspect(3306));
+    // a throwaway listener in another process
+    let mut child = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", "$l=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Any,18997);$l.Start();Start-Sleep 60"])
+        .spawn().unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    let i = ports::inspect(18997);
+    println!("18997: {i:?}");
+    assert_eq!(i.pid, Some(child.id()));
+    assert!(i.path.as_deref().unwrap_or("").to_lowercase().ends_with("powershell.exe"));
+    let all = ports::listeners();
+    println!("listeners: {}", all.len());
+    assert!(all.iter().any(|p| p.port == 18997 && p.path.is_some()));
+    ports::kill(child.id()).unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert!(child.try_wait().unwrap().is_some());
+    assert!(ports::is_free(18997));
+    assert!(ports::kill(4).is_err());
+}

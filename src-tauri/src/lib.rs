@@ -135,7 +135,11 @@ fn save_settings(app: State<App>, settings: Settings) -> R<()> {
 }
 
 #[tauri::command]
-fn port_check(port: u16) -> ports::PortInfo {
+async fn port_check(port: u16) -> ports::PortInfo {
+    tauri::async_runtime::spawn_blocking(move || ports::inspect(port)).await.unwrap_or(ports::PortInfo { port, free: true, pid: None, process: None, path: None, reserved: None })
+}
+#[allow(dead_code)]
+fn port_check_sync(port: u16) -> ports::PortInfo {
     ports::inspect(port)
 }
 
@@ -283,6 +287,29 @@ async fn conf_save(app: tauri::AppHandle, name: String, text: String) -> R<Strin
         Ok(u.display().to_string())
     }).await.map_err(e)?
 }
+#[tauri::command]
+async fn kill_pid(app: tauri::AppHandle, pid: u32) -> R<()> {
+    tauri::async_runtime::spawn_blocking(move || ports::kill(pid)).await.map_err(e)?.map_err(e)?;
+    let _ = app.emit("services-changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+async fn reset_reserved_ports() -> R<()> {
+    tauri::async_runtime::spawn_blocking(ports::reset_reserved).await.map_err(e)?.map_err(e)
+}
+
+#[tauri::command]
+fn reveal_path(path: String) -> R<()> {
+    std::process::Command::new("explorer").arg(format!("/select,{path}")).spawn().map(|_| ()).map_err(e)
+}
+
+/// Every TCP port something listens on, with its owner (for Tools > Ports).
+#[tauri::command]
+async fn list_listeners() -> R<Vec<ports::PortInfo>> {
+    tauri::async_runtime::spawn_blocking(|| ports::listeners()).await.map_err(e)
+}
+
 #[tauri::command]
 async fn list_dbs(app: tauri::AppHandle) -> R<Vec<String>> {
     let s = app.state::<App>().settings.lock().unwrap().clone();
@@ -545,7 +572,7 @@ pub fn run() {
             snapshot, service, start_all, stop_all, set_version, save_settings, port_check, reload_sites,
             sync_hosts, log_list, log_tail, log_clear, catalog, download, open_path, config_test,
             install_missing, missing, ssl_status, ssl_enable, ssl_disable, autostart_get, autostart_set,
-            import_inspect, import_run, create_site, list_dbs, open_db, move_legacy, php_exts, php_ext_set, php_ext_install, conf_get, conf_save
+            import_inspect, import_run, create_site, list_dbs, open_db, move_legacy, kill_pid, reset_reserved_ports, reveal_path, list_listeners, php_exts, php_ext_set, php_ext_install, conf_get, conf_save
         ])
         .setup(move |app| {
             build_tray(app)?;
