@@ -1,6 +1,8 @@
+import React from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { t, setLang, type Lang } from "./i18n";
 
 type Kind = "apache" | "nginx" | "php" | "mysql" | "redis" | "mailpit";
 type State = "stopped" | "running" | "error" | "missing";
@@ -12,7 +14,7 @@ interface Settings {
   www?: string | null; extra_bin_roots: string[]; tld: string;
   ports: { http: number; nginx: number; mysql: number; php_fcgi: number; https: number; nginx_https: number; redis: number; mailpit_smtp: number; mailpit_ui: number };
   versions: Record<Kind, string | null>; start_all: string[]; theme: string;
-  ssl: boolean; start_all_on_launch: boolean; close_to_tray: boolean;
+  ssl: boolean; start_all_on_launch: boolean; close_to_tray: boolean; lang: string;
 }
 interface Snapshot { settings: Settings; home: string; www: string; services: Status[]; installs: Install[]; sites: Site[] }
 interface Entry { kind: Kind; version: string; url: string; note?: string }
@@ -35,6 +37,7 @@ const ICONS: Record<Tab, string> = {
 
 export default function App() {
   const [tab, setTab] = useState<Tab>("services");
+  const [about, setAbout] = useState(false);
   const [snap, setSnap] = useState<Snapshot | null>(null);
   const [busy, setBusy] = useState<Record<string, boolean>>({});
   const [toast, setToast] = useState<{ text: string; ok?: boolean } | null>(null);
@@ -50,6 +53,13 @@ export default function App() {
   useEffect(() => { refresh(); const t = setInterval(refresh, 2500); return () => clearInterval(t); }, [refresh]);
   useEffect(() => { const un = listen("services-changed", () => refresh()); return () => { un.then((f) => f()); }; }, [refresh]);
   useEffect(() => { document.documentElement.dataset.theme = snap?.settings.theme ?? "dark"; }, [snap?.settings.theme]);
+  if (snap) setLang((snap.settings.lang as Lang) ?? "en");
+  const quick = (patch: Partial<Settings>) => {
+    if (!snap) return;
+    const settings = { ...snap.settings, ...patch };
+    setSnap({ ...snap, settings });
+    invoke("save_settings", { settings }).catch((e) => setToast({ text: String(e) }));
+  };
   useEffect(() => { if (!toast) return; const t = setTimeout(() => setToast(null), 6000); return () => clearTimeout(t); }, [toast]);
 
   const run = async (key: string, fn: () => Promise<unknown>, okText?: string) => {
@@ -65,17 +75,28 @@ export default function App() {
       <aside className="side">
         <div className="brand">
           <img src="/logo.png" alt="" />
-          <div><div className="name">Wagon R</div><div className="tag">Local stack, zero drag</div></div>
+          <div><div className="name">{t("Wagon R")}</div><div className="tag">{t("Local stack, zero drag")}</div></div>
         </div>
-        {(Object.keys(ICONS) as Tab[]).map((t) => (
-          <button key={t} className={`nav ${tab === t ? "active" : ""}`} onClick={() => setTab(t)} aria-current={tab === t}>
-            <Icon d={ICONS[t]} /><span className="label">{t[0].toUpperCase() + t.slice(1)}</span>
+        {(Object.keys(ICONS) as Tab[]).map((k) => (
+          <button key={k} className={`nav ${tab === k ? "active" : ""}`} onClick={() => setTab(k)} aria-current={tab === k}>
+            <Icon d={ICONS[k]} /><span className="label">{t(k[0].toUpperCase() + k.slice(1))}</span>
           </button>
         ))}
-        <div className="foot mono">v0.1.0 · MIT</div>
+        <div className="foot">
+          {snap && <div className="row" style={{ marginBottom: 8, gap: 6 }}>
+            <button className="btn sm" title={t(snap.settings.theme === "light" ? "Switch to dark" : "Switch to light")} aria-label={t("Theme")}
+              onClick={() => quick({ theme: snap.settings.theme === "light" ? "dark" : "light" })}>{snap.settings.theme === "light" ? "☾" : "☀"}</button>
+            <button className="btn sm mono" title={t("Language")} aria-label={t("Language")}
+              onClick={() => quick({ lang: snap.settings.lang === "vi" ? "en" : "vi" })}>{snap.settings.lang === "vi" ? "VI" : "EN"}</button>
+          </div>}
+          <button className="nav" style={{ width: "100%", padding: "6px 8px" }} onClick={() => setAbout(true)}>
+            <Icon d="M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 11v6M12 7.5v0" /><span className="label">{t("About")}</span>
+          </button>
+          <div className="mono" style={{ paddingLeft: 8 }}>v0.1.0 · MIT</div>
+        </div>
       </aside>
       <main className="main">
-        {!snap ? <div className="empty">Loading…</div> : (
+        {!snap ? <div className="empty">{t("Loading…")}</div> : (
           <>
             {tab === "services" && <Services snap={snap} busy={busy} anyBusy={anyBusy} run={run} />}
             {tab === "sites" && <Sites snap={snap} busy={busy} run={run} />}
@@ -86,6 +107,7 @@ export default function App() {
           </>
         )}
       </main>
+      {about && <About onClose={() => setAbout(false)} />}
       {toast && <div className={`toast ${toast.ok ? "ok" : ""}`} role="status" onClick={() => setToast(null)}>{toast.text}</div>}
     </div>
   );
@@ -103,10 +125,10 @@ function Services({ snap, busy, anyBusy, run }: { snap: Snapshot; busy: Record<s
   return (
     <>
       <div className="head">
-        <div><h1>Services</h1><p>Home <span className="mono">{snap.home}</span></p></div>
+        <div><h1>{t("Services")}</h1><p>{t("Home")} <span className="mono">{snap.home}</span></p></div>
         <div className="row">
-          <button className="btn" disabled={anyBusy || running === 0} onClick={() => run("all", () => invoke("stop_all"))}>Stop All</button>
-          <button className="btn primary" disabled={anyBusy} onClick={startAll}>{busy.all ? "Starting…" : "Start All"}</button>
+          <button className="btn" disabled={anyBusy || running === 0} onClick={() => run("all", () => invoke("stop_all"))}>{t("Stop All")}</button>
+          <button className="btn primary" disabled={anyBusy} onClick={startAll}>{busy.all ? t("Starting…") : t("Start All")}</button>
         </div>
       </div>
       <InstallBanner busy={busy} run={run} snap={snap} />
@@ -126,7 +148,7 @@ function ServiceRow({ s, snap, busy, run }: { s: Status; snap: Snapshot; busy: b
   const versions = snap.installs.filter((i) => i.kind === s.kind);
   const act = (action: string) => run(s.kind, () => invoke("service", { name: s.kind, action }));
   const dot = busy ? "busy" : s.state;
-  const stateText = busy ? "working…" : s.state === "running" ? `running · pid ${s.pid}` : s.state;
+  const stateText = busy ? t("working…") : s.state === "running" ? `${t("running")} · pid ${s.pid}` : t(s.state);
   return (
     <div className="svc">
       <span className={`dot ${dot}`} aria-hidden />
@@ -137,18 +159,18 @@ function ServiceRow({ s, snap, busy, run }: { s: Status; snap: Snapshot; busy: b
             onChange={(e) => run(s.kind, () => invoke("set_version", { name: s.kind, version: e.target.value }), `${LABEL[s.kind]} → ${e.target.value}`)}>
             {versions.map((v) => <option key={v.path} value={v.version}>{v.version}{v.source !== "wagon-r" ? " (external)" : ""}</option>)}
           </select>
-        ) : <span className="muted">Not installed — see Downloads</span>}
+        ) : <span className="muted">{t("Not installed — see Downloads")}</span>}
       </div>
       <div className="port mono muted">{s.kind === "mailpit" && s.state === "running"
         ? <a className="domain" href={`http://127.0.0.1:${s.port}/`} target="_blank" rel="noreferrer">:{s.port}</a> : `:${s.port}`}</div>
       <div className="row">
         {s.state === "running" ? (
           <>
-            <button className="btn sm" disabled={busy} onClick={() => act("restart")}>Restart</button>
-            <button className="btn sm danger" disabled={busy} onClick={() => act("stop")}>Stop</button>
+            <button className="btn sm" disabled={busy} onClick={() => act("restart")}>{t("Restart")}</button>
+            <button className="btn sm danger" disabled={busy} onClick={() => act("stop")}>{t("Stop")}</button>
           </>
         ) : (
-          <button className="btn sm" disabled={busy || s.state === "missing"} onClick={() => act("start")}>Start</button>
+          <button className="btn sm" disabled={busy || s.state === "missing"} onClick={() => act("start")}>{t("Start")}</button>
         )}
       </div>
       {s.conflict && s.state !== "running" && (
@@ -164,20 +186,20 @@ function Sites({ snap, busy, run }: { snap: Snapshot; busy: Record<string, boole
   return (
     <>
       <div className="head">
-        <div><h1>Sites</h1><p>Every folder in <span className="mono">{snap.www}</span> becomes <span className="mono">name.{snap.settings.tld}</span></p></div>
+        <div><h1>{t("Sites")}</h1><p>{t("Every folder in")} <span className="mono">{snap.www}</span> becomes <span className="mono">name.{snap.settings.tld}</span></p></div>
         <div className="row">
-          <button className="btn" onClick={() => invoke("open_path", { path: snap.www })}>Open www</button>
-          <button className="btn" disabled={busy.reload} onClick={() => run("reload", () => invoke("reload_sites"), "Virtual hosts reloaded")}>Reload vhosts</button>
+          <button className="btn" onClick={() => invoke("open_path", { path: snap.www })}>{t("Open www")}</button>
+          <button className="btn" disabled={busy.reload} onClick={() => run("reload", () => invoke("reload_sites"), t("Virtual hosts reloaded"))}>{t("Reload vhosts")}</button>
           <button className="btn primary" disabled={busy.hosts} onClick={() => run("hosts", async () => {
             const changed = await invoke<boolean>("sync_hosts");
             if (!changed) return;
-          }, "hosts file is in sync")}>Sync hosts (admin)</button>
+          }, "hosts file is in sync")}>{t("Sync hosts (admin)")}</button>
         </div>
       </div>
       <div className="card">
-        {snap.sites.length === 0 ? <div className="empty">No folders yet. Create one in www and press Reload vhosts.</div> : (
+        {snap.sites.length === 0 ? <div className="empty">{t("No folders yet. Create one in www and press Reload vhosts.")}</div> : (
           <table>
-            <thead><tr><th>Domain</th><th>Document root</th></tr></thead>
+            <thead><tr><th>{t("Domain")}</th><th>{t("Document root")}</th></tr></thead>
             <tbody>
               {snap.sites.map((s) => {
                 const url = snap.settings.ssl
@@ -227,15 +249,15 @@ function Logs() {
   const cls = (l: string) => (/\b(error|fatal|crit|emerg)\b/i.test(l) ? "e" : /\bwarn(ing)?\b/i.test(l) ? "w" : "");
   return (
     <>
-      <div className="head"><div><h1>Logs</h1><p>Live tail, refreshed every 1.5 s</p></div></div>
+      <div className="head"><div><h1>{t("Logs")}</h1><p>{t("Live tail, refreshed every 1.5 s")}</p></div></div>
       <div className="card">
         <div className="title">
-          <select aria-label="Log file" value={cur} onChange={(e) => setCur(e.target.value)} style={{ maxWidth: 320 }}>
+          <select aria-label={t("Log file")} value={cur} onChange={(e) => setCur(e.target.value)} style={{ maxWidth: 320 }}>
             {files.map((f) => <option key={f.name} value={f.name}>{f.name} ({Math.ceil(f.size / 1024)} KB)</option>)}
           </select>
           <div className="row">
-            <label className="row muted" style={{ fontWeight: 400 }}><input type="checkbox" checked={follow} onChange={(e) => setFollow(e.target.checked)} /> Follow</label>
-            <button className="btn sm" disabled={!cur} onClick={() => invoke("log_clear", { name: cur }).then(() => setLines([]))}>Clear</button>
+            <label className="row muted" style={{ fontWeight: 400 }}><input type="checkbox" checked={follow} onChange={(e) => setFollow(e.target.checked)} /> {t("Follow")}</label>
+            <button className="btn sm" disabled={!cur} onClick={() => invoke("log_clear", { name: cur }).then(() => setLines([]))}>{t("Clear")}</button>
           </div>
         </div>
         <pre className="log" ref={pre}>
@@ -260,10 +282,10 @@ function Downloads({ snap, run, busy }: { snap: Snapshot; run: Run; busy: Record
   const have = new Set(snap.installs.filter((i) => i.source === "wagon-r").map((i) => `${i.kind}/${i.version}`));
   return (
     <>
-      <div className="head"><div><h1>Downloads</h1><p>Official builds, unpacked into <span className="mono">{snap.home}\bin</span></p></div></div>
+      <div className="head"><div><h1>{t("Downloads")}</h1><p>{t("Official builds, unpacked into")} <span className="mono">{snap.home}\bin</span></p></div></div>
       <div className="card">
         <table>
-          <thead><tr><th>Service</th><th>Version</th><th>Source</th><th></th></tr></thead>
+          <thead><tr><th>{t("Service")}</th><th>{t("Version")}</th><th>{t("Source")}</th><th></th></tr></thead>
           <tbody>
             {cat.map((e) => {
               const key = `${e.kind}/${e.version}`;
@@ -274,10 +296,10 @@ function Downloads({ snap, run, busy }: { snap: Snapshot; run: Run; busy: Record
                   <td className="mono">{e.version}{e.note && <div className="muted" style={{ fontFamily: "var(--ui)", fontSize: 12 }}>{e.note}</div>}</td>
                   <td className="mono muted" style={{ fontSize: 12 }}>{new URL(e.url).host}</td>
                   <td style={{ width: 160 }}>
-                    {have.has(key) ? <span style={{ color: "var(--accent)" }}>Installed</span> : busy[key] ? (
+                    {have.has(key) ? <span style={{ color: "var(--accent)" }}>{t("Installed")}</span> : busy[key] ? (
                       <div className="bar" aria-label="progress"><span style={{ width: `${Math.round((p ?? 0) * 100)}%` }} /></div>
                     ) : (
-                      <button className="btn sm" onClick={() => run(key, () => invoke("download", { entry: e }), `${e.version} installed`)}>Download</button>
+                      <button className="btn sm" onClick={() => run(key, () => invoke("download", { entry: e }), `${e.version} installed`)}>{t("Download")}</button>
                     )}
                   </td>
                 </tr>
@@ -302,23 +324,23 @@ function SettingsView({ snap, run }: { snap: Snapshot; run: Run }) {
   const PortField = ({ k, label }: { k: keyof Settings["ports"]; label: string }) => {
     const c = check[s.ports[k]];
     return (
-      <label>{label}
+      <label>{t(label)}
         <input type="number" className="mono" value={s.ports[k]} min={1} max={65535} onChange={(e) => setPort(k, e.target.value)} />
-        {c && <span style={{ color: c.free ? "var(--accent)" : "var(--warn)" }}>{c.free ? "free" : `in use by ${c.process ?? "?"}${c.pid ? ` (${c.pid})` : ""}`}</span>}
+        {c && <span style={{ color: c.free ? "var(--accent)" : "var(--warn)" }}>{c.free ? t("free") : `${t("in use by")} ${c.process ?? "?"}${c.pid ? ` (${c.pid})` : ""}`}</span>}
       </label>
     );
   };
   return (
     <>
       <div className="head">
-        <div><h1>Settings</h1><p>Saved to <span className="mono">{snap.home}\wagon-r.json</span>. Restart a service to apply.</p></div>
+        <div><h1>{t("Settings")}</h1><p>{t("Saved to")} <span className="mono">{snap.home}\wagon-r.json</span>. Restart a service to apply.</p></div>
         <div className="row">
-          <button className="btn" onClick={testPorts}>Check ports</button>
-          <button className="btn primary" onClick={() => run("save", () => invoke("save_settings", { settings: s }), "Settings saved")}>Save</button>
+          <button className="btn" onClick={testPorts}>{t("Check ports")}</button>
+          <button className="btn primary" onClick={() => run("save", () => invoke("save_settings", { settings: s }), t("Settings saved"))}>{t("Save")}</button>
         </div>
       </div>
       <div className="card">
-        <div className="title">Ports</div>
+        <div className="title">{t("Ports")}</div>
         <div className="form">
           {PortField({ k: "http", label: "Apache HTTP" })}
           {PortField({ k: "nginx", label: "Nginx HTTP" })}
@@ -332,10 +354,10 @@ function SettingsView({ snap, run }: { snap: Snapshot; run: Run }) {
         </div>
       </div>
       <div className="card">
-        <div className="title">Paths & behaviour</div>
+        <div className="title">{t("Paths & behaviour")}</div>
         <div className="form">
-          <label>Document root (empty = home\www)<input type="text" className="mono" value={s.www ?? ""} onChange={(e) => setS({ ...s, www: e.target.value || null })} /></label>
-          <label>Domain suffix<input type="text" className="mono" value={s.tld} onChange={(e) => setS({ ...s, tld: e.target.value.replace(/^\./, "") })} /></label>
+          <label>{t("Document root (empty = home\\www)")}<input type="text" className="mono" value={s.www ?? ""} onChange={(e) => setS({ ...s, www: e.target.value || null })} /></label>
+          <label>{t("Domain suffix")}<input type="text" className="mono" value={s.tld} onChange={(e) => setS({ ...s, tld: e.target.value.replace(/^\./, "") })} /></label>
           <label>Extra binary folders (read-only, one per line)
             <textarea className="mono" rows={3} style={{ background: "var(--bg)", border: "1px solid var(--border)", borderRadius: 8, padding: 8, color: "inherit" }}
               value={s.extra_bin_roots.join("\n")} onChange={(e) => setS({ ...s, extra_bin_roots: e.target.value.split("\n").map((x) => x.trim()).filter(Boolean) })} />
@@ -350,7 +372,7 @@ function SettingsView({ snap, run }: { snap: Snapshot; run: Run }) {
             </div>
           </label>
           <label>Theme
-            <select value={s.theme} onChange={(e) => setS({ ...s, theme: e.target.value })}><option value="dark">Dark</option><option value="light">Light</option></select>
+            <select value={s.theme} onChange={(e) => setS({ ...s, theme: e.target.value })}><option value="dark">{t("Dark")}</option><option value="light">{t("Light")}</option></select>
           </label>
         </div>
       </div>
@@ -374,14 +396,14 @@ function InstallBanner({ snap, busy, run }: { snap: Snapshot; busy: Record<strin
     <div className="card" style={{ borderColor: "var(--accent)" }}>
       <div className="title">
         <span>{missing.length} service{missing.length > 1 ? "s" : ""} not installed yet</span>
-        <button className="btn primary" disabled={busy.install} onClick={() => run("install", () => invoke("install_missing"), "Stack installed. Press Start All.")}>
-          {busy.install ? "Installing�" : "Install stack"}
+        <button className="btn primary" disabled={busy.install} onClick={() => run("install", () => invoke("install_missing"), t("Stack installed. Press Start All."))}>
+          {busy.install ? t("Installing…") : t("Install stack")}
         </button>
       </div>
       <div style={{ padding: "10px 16px", display: "grid", gap: 8 }}>
-        <div className="muted">Downloads official builds into <span className="mono">{snap.home}\bin</span>:{" "}
+        <div className="muted">{t("Downloads official builds into")} <span className="mono">{snap.home}\bin</span>:{" "}
           <span className="mono">{missing.map((m) => m.version).join(", ")}</span></div>
-        {busy.install && <><div className="mono muted" style={{ fontSize: 12 }}>{step} � {Math.round(pct * 100)}%</div><div className="bar"><span style={{ width: `${Math.round(pct * 100)}%` }} /></div></>}
+        {busy.install && <><div className="mono muted" style={{ fontSize: 12 }}>{step} … {Math.round(pct * 100)}%</div><div className="bar"><span style={{ width: `${Math.round(pct * 100)}%` }} /></div></>}
       </div>
     </div>
   );
@@ -408,16 +430,16 @@ function Tools({ snap, busy, run }: { snap: Snapshot; busy: Record<string, boole
   );
   return (
     <>
-      <div className="head"><div><h1>Tools</h1><p>HTTPS, startup and database import</p></div></div>
+      <div className="head"><div><h1>{t("Tools")}</h1><p>{t("HTTPS, startup and database import")}</p></div></div>
 
       <div className="card">
         <div className="title">
-          <span className="row"><span className={`dot ${snap.settings.ssl && ssl?.cert ? "running" : ""}`} />HTTPS (mkcert)</span>
+          <span className="row"><span className={`dot ${snap.settings.ssl && ssl?.cert ? "running" : ""}`} />{t("HTTPS (mkcert)")}</span>
           <div className="row">
             {snap.settings.ssl ? <>
-              <button className="btn sm" disabled={busy.ssl} onClick={() => run("ssl", () => invoke("ssl_enable", { trust: false }), "Certificate re-issued")}>Re-issue for new sites</button>
-              <button className="btn sm danger" disabled={busy.ssl} onClick={() => run("ssl", () => invoke("ssl_disable"), "HTTPS off")}>Turn off</button>
-            </> : <button className="btn primary" disabled={busy.ssl} onClick={() => run("ssl", () => invoke("ssl_enable", { trust: true }), "HTTPS on")}>{busy.ssl ? "Setting up�" : "Enable HTTPS"}</button>}
+              <button className="btn sm" disabled={busy.ssl} onClick={() => run("ssl", () => invoke("ssl_enable", { trust: false }), t("Certificate re-issued"))}>{t("Re-issue for new sites")}</button>
+              <button className="btn sm danger" disabled={busy.ssl} onClick={() => run("ssl", () => invoke("ssl_disable"), t("HTTPS off"))}>{t("Turn off")}</button>
+            </> : <button className="btn primary" disabled={busy.ssl} onClick={() => run("ssl", () => invoke("ssl_enable", { trust: true }), t("HTTPS on"))}>{busy.ssl ? t("Setting up…") : t("Enable HTTPS")}</button>}
           </div>
         </div>
         <div style={{ padding: "12px 16px" }} className="muted">
@@ -428,30 +450,76 @@ function Tools({ snap, busy, run }: { snap: Snapshot; busy: Record<string, boole
       </div>
 
       <div className="card">
-        <div className="title">Startup & tray</div>
-        <Toggle on={auto} label="Launch at Windows sign-in" hint="Starts minimized to the tray" onChange={(v) => run("auto", async () => { await invoke("autostart_set", { on: v }); setAuto(v); })} />
-        <Toggle on={snap.settings.start_all_on_launch} label="Start All when Wagon R opens" hint={`Starts: ${snap.settings.start_all.join(", ")}`} onChange={(v) => save({ start_all_on_launch: v })} />
-        <Toggle on={snap.settings.close_to_tray} label="Close to tray" hint="The close button hides the window; services keep running. Quit from the tray icon." onChange={(v) => save({ close_to_tray: v })} />
+        <div className="title">{t("Startup & tray")}</div>
+        <Toggle on={auto} label={t("Launch at Windows sign-in")} hint={t("Starts minimized to the tray")} onChange={(v) => run("auto", async () => { await invoke("autostart_set", { on: v }); setAuto(v); })} />
+        <Toggle on={snap.settings.start_all_on_launch} label={t("Start All when Wagon R opens")} hint={`Starts: ${snap.settings.start_all.join(", ")}`} onChange={(v) => save({ start_all_on_launch: v })} />
+        <Toggle on={snap.settings.close_to_tray} label={t("Close to tray")} hint={t("The close button hides the window; services keep running. Quit from the tray icon.")} onChange={(v) => save({ close_to_tray: v })} />
       </div>
 
       <div className="card">
-        <div className="title">Import MySQL data</div>
+        <div className="title">{t("Import MySQL data")}</div>
         <div className="form" style={{ gridTemplateColumns: "1fr auto", alignItems: "end" }}>
           <label>MySQL data folder from another local stack (it is copied; the original is never changed)
             <input type="text" className="mono" placeholder="C:\old-stack\data\mysql-8" value={path} onChange={(e) => { setPath(e.target.value); setPlan(null); }} />
           </label>
-          <button className="btn" disabled={!path} onClick={() => run("inspect", async () => setPlan(await invoke<ImportPlan>("import_inspect", { path })))}>Inspect</button>
+          <button className="btn" disabled={!path} onClick={() => run("inspect", async () => setPlan(await invoke<ImportPlan>("import_inspect", { path })))}>{t("Inspect")}</button>
         </div>
         {plan && (
           <div style={{ padding: "0 16px 16px", display: "grid", gap: 8 }}>
-            <div className="muted">{plan.databases.length} databases � {plan.size_mb} MB � written by MySQL <span className="mono">{plan.server_version ?? "?"}</span> ? runs on <span className="mono">{plan.use_version ?? "no MySQL installed"}</span></div>
+            <div className="muted">{plan.databases.length} databases … {plan.size_mb} MB … written by MySQL <span className="mono">{plan.server_version ?? "?"}</span> ? runs on <span className="mono">{plan.use_version ?? "no MySQL installed"}</span></div>
             <div className="mono" style={{ fontSize: 12 }}>{plan.databases.join("  ")}</div>
-            <div className="msg warn" style={{ fontSize: 12 }}>Stop the other stack's MySQL first. Your current Wagon R data is kept as a .bak folder.</div>
+            <div className="msg warn" style={{ fontSize: 12 }}>{t("Stop the other stack's MySQL first. Your current Wagon R data is kept as a .bak folder.")}</div>
             {busy.import && <div className="mono muted" style={{ fontSize: 12 }}>copied {Math.round(copied / 1048576)} / {plan.size_mb} MB</div>}
-            <div><button className="btn primary" disabled={busy.import || !plan.use_version} onClick={() => run("import", () => invoke("import_run", { path }), "Imported. MySQL restarted with the copied data.")}>{busy.import ? "Copying�" : "Copy into Wagon R"}</button></div>
+            <div><button className="btn primary" disabled={busy.import || !plan.use_version} onClick={() => run("import", () => invoke("import_run", { path }), t("Imported. MySQL restarted with the copied data."))}>{busy.import ? t("Copying…") : t("Copy into Wagon R")}</button></div>
           </div>
         )}
       </div>
     </>
+  );
+}
+const REPO = "https://github.com/leotrinh/wagon-r";
+const COFFEE = "https://buymeacoffee.com/leotrinh";
+const MOMO = "https://me.momo.vn/2pIou1iyFkuKtGT9TbIy";
+const STORE = "http://store.tinhtd.info";
+
+function About({ onClose }: { onClose: () => void }) {
+  const open = (url: string) => invoke("open_path", { path: url });
+  useEffect(() => {
+    const k = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    window.addEventListener("keydown", k);
+    return () => window.removeEventListener("keydown", k);
+  }, [onClose]);
+  const A = ({ url, children }: { url: string; children: React.ReactNode }) => (
+    <a href={url} style={{ color: "var(--text)" }} onClick={(e) => { e.preventDefault(); open(url); }}>{children}</a>
+  );
+  return (
+    <div className="modal-bg" onClick={onClose}>
+      <div className="modal" role="dialog" aria-modal="true" aria-labelledby="about-title" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-head">
+          <span id="about-title">{t("About Wagon R")}</span>
+          <button className="btn sm" style={{ border: 0 }} aria-label={t("Close")} onClick={onClose}>✕</button>
+        </div>
+        <div className="modal-body">
+          <img src="/logo.png" alt="" style={{ width: 64, height: 64, borderRadius: 14 }} />
+          <div style={{ fontSize: 20, fontWeight: 700 }}>Wagon R</div>
+          <div className="muted" style={{ fontSize: 13 }}>{t("Version")} 0.1.0</div>
+          <div>{t("A fast, self-contained local web stack for Windows.")}</div>
+          <div className="muted" style={{ fontSize: 13 }}>Made with <span style={{ color: "var(--err)" }}>❤️</span> by <A url={STORE}>Leo</A> · <A url={STORE}>store.tinhtd.info</A></div>
+          <div className="row" style={{ justifyContent: "center", marginTop: 6 }}>
+            <button className="dbtn bmc" onClick={() => open(COFFEE)}>☕ {t("Buy me a coffee")}</button>
+            <button className="dbtn momo" onClick={() => open(MOMO)}><span className="mm">mo<br />mo</span>{t("Buy Leo a coffee (MoMo)")}</button>
+          </div>
+          <div className="row" style={{ justifyContent: "center" }}>
+            <button className="btn" onClick={() => open(STORE)}>{t("More apps by Leo")}</button>
+            <button className="btn" onClick={() => open(REPO)}>GitHub</button>
+            <button className="btn" style={{ border: 0 }} onClick={onClose}>{t("Close")}</button>
+          </div>
+          <div className="muted" style={{ fontSize: 12, marginTop: 8 }}>
+            <A url={`${REPO}/blob/main/CONTRIBUTORS.md`}>{t("Contributors")}</A> · <A url={`${REPO}/blob/main/LICENSE`}>{t("MIT License")}</A> · <A url={`${REPO}/issues`}>{t("Report an issue")}</A>
+            <div style={{ marginTop: 6 }}>{t("No telemetry, no ads. Wagon R goes online only when you download a server build.")}</div>
+          </div>
+        </div>
+      </div>
+    </div>
   );
 }

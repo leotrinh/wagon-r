@@ -28,6 +28,17 @@
     "publisher": "Leo",
     "copyright": "MIT © Leo",
     "shortDescription": "Local stack, zero drag",
+    "longDescription": "Wagon R - open-source local web stack for Windows (Apache, Nginx, PHP, MySQL, Redis, Mailpit). MIT, by Leo. https://github.com/leotrinh/wagon-r",
+    "homepage": "https://github.com/leotrinh/wagon-r",
+    "licenseFile": "installer/ABOUT.txt",
+    "windows": {
+      "nsis": {
+        "installerIcon": "installer/installer.ico",
+        "headerImage": "installer/header.bmp",
+        "sidebarImage": "installer/sidebar.bmp",
+        "installMode": "currentUser"
+      }
+    },
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"]
   }
 }

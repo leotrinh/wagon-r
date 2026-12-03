@@ -108,3 +108,15 @@ a.domain:hover { color: var(--accent-hi); text-decoration: underline; }
 .toast { position: fixed; right: 16px; bottom: 16px; max-width: 420px; padding: 10px 14px; border-radius: 10px; border: 1px solid var(--err); background: var(--surface); color: var(--text); font-size: 13px; white-space: pre-wrap; }
 .toast.ok { border-color: var(--accent); }
 .empty { padding: 24px 16px; color: var(--muted); }
+
+.modal-bg { position: fixed; inset: 0; background: color-mix(in srgb, var(--bg) 70%, transparent); backdrop-filter: blur(3px); display: grid; place-items: center; padding: 16px; z-index: 10; }
+.modal { width: min(440px, 100%); background: var(--surface); border: 1px solid var(--border); border-radius: 12px; }
+.modal-head { display: flex; justify-content: space-between; align-items: center; padding: 12px 16px; border-bottom: 1px solid var(--border); font-weight: 600; }
+.modal-body { padding: 22px 20px; display: flex; flex-direction: column; align-items: center; gap: 6px; text-align: center; }
+
+.dbtn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 9px 14px; border-radius: 10px; border: 0; font-weight: 700; cursor: pointer; transition: filter .15s, transform .15s; }
+.dbtn:hover { filter: brightness(1.06); transform: translateY(-1px); }
+.dbtn.bmc { background: #ffdd00; color: #b91c1c; box-shadow: inset 0 0 0 2px #dc2626; }
+.dbtn.momo { background: #a50064; color: #fff; }
+.dbtn.momo .mm { display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: 5px; border: 1.5px solid rgba(255,255,255,.85); font-size: 7.5px; line-height: .95; font-weight: 800; letter-spacing: -.02em; }
+@media (prefers-reduced-motion: reduce) { .dbtn:hover { transform: none; } }

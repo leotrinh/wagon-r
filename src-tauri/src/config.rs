@@ -58,6 +58,8 @@ pub struct Settings {
     /// Which services "Start All" launches.
     pub start_all: Vec<String>,
     pub theme: String,
+    /// UI language: "en" or "vi".
+    pub lang: String,
     /// Serve sites over HTTPS with a mkcert certificate.
     pub ssl: bool,
     /// Run Start All when the app launches.
@@ -77,6 +79,7 @@ impl Default for Settings {
             versions: Versions::default(),
             start_all: vec!["apache".into(), "php".into(), "mysql".into()],
             theme: "dark".into(),
+            lang: "en".into(),
             ssl: false,
             start_all_on_launch: false,
             close_to_tray: true,
