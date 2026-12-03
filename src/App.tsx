@@ -40,6 +40,16 @@ const ICONS: Record<Tab, string> = {
 export default function App() {
   const [tab, setTab] = useState<Tab>("services");
   const [about, setAbout] = useState(false);
+  useEffect(() => {
+    const h = (e: MouseEvent) => {
+      const a = (e.target as HTMLElement)?.closest?.("a[href]") as HTMLAnchorElement | null;
+      if (!a || !/^https?:\/\//i.test(a.href) || a.href.startsWith(location.origin)) return;
+      e.preventDefault();
+      invoke("open_url", { url: a.href }).catch(() => {});
+    };
+    document.addEventListener("click", h, true);
+    return () => document.removeEventListener("click", h, true);
+  }, []);
   useEffect(() => { const un = listen("show-about", () => setAbout(true)); return () => { un.then((f) => f()); }; }, []);
   const [snap, setSnap] = useState<Snapshot | null>(null);
   const [busy, setBusy] = useState<Record<string, boolean>>({});
@@ -211,6 +221,10 @@ function Sites({ snap, busy, run }: { snap: Snapshot; busy: Record<string, boole
   const [dbs, setDbs] = useState<string[]>([]);
   const mysqlUp = snap.services.some((x) => x.kind === "mysql" && x.state === "running");
   useEffect(() => { if (mysqlUp) invoke<string[]>("list_dbs").then(setDbs).catch(() => setDbs([])); else setDbs([]); }, [mysqlUp, snap.sites.length, creating]);
+  const [q, setQ] = useState("");
+  const ql = q.trim().toLowerCase();
+  const list = snap.sites.filter((s) => !ql || s.name.toLowerCase().includes(ql) || s.domain.toLowerCase().includes(ql) || s.root.toLowerCase().includes(ql)
+    || (tun?.shares.find((x) => x.site === s.name)?.url ?? "").toLowerCase().includes(ql));
   const openDb = (db?: string) => run("db", async () => { const url = await invoke<string>("open_db", { db: db ?? null }); await invoke("open_path", { path: url }); });
   return (
     <>
@@ -229,17 +243,28 @@ function Sites({ snap, busy, run }: { snap: Snapshot; busy: Record<string, boole
         </div>
       </div>
       <div className="card">
-        {snap.sites.length === 0 ? <div className="empty">{t("No folders yet. Create one in www and press Reload vhosts.")}</div> : (
-          <table>
+        {snap.sites.length > 0 && (
+          <div className="card-head row" style={{ justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+            <input type="search" placeholder={t("Search by name, domain, folder or public URL")} value={q} onChange={(e) => setQ(e.target.value)}
+              style={{ flex: "1 1 260px", maxWidth: 420 }} aria-label={t("Search sites")} />
+            <span className="muted" style={{ fontSize: 12 }}>{list.length} / {snap.sites.length} {t("sites")}</span>
+          </div>
+        )}
+        {snap.sites.length === 0 ? <div className="empty">{t("No folders yet. Create one in www and press Reload vhosts.")}</div> : list.length === 0 ? <div className="empty">{t("No site matches")} "{q}"</div> : (
+          <table className="sites">
             <thead><tr><th>{t("Domain")}</th><th>{t("Document root")}</th><th></th></tr></thead>
             <tbody>
-              {snap.sites.map((s) => {
+              {list.map((s) => {
                 const url = snap.settings.ssl
                   ? `https://${s.domain}${snap.settings.ports.https === 443 ? "" : `:${snap.settings.ports.https}`}/`
                   : `http://${s.domain}${port === 80 ? "" : `:${port}`}/`;
                 return (
                   <tr key={s.domain}>
-                    <td><a className="domain" href={url} target="_blank" rel="noreferrer">{s.domain}</a></td>
+                    <td><a className="domain" href={url} target="_blank" rel="noreferrer">{s.domain}</a>
+                      {(() => { const sh = tun?.shares.find((x) => x.site === s.name); return sh ? (
+                        <div className="share-on"><span className="dot running" aria-hidden />
+                          <a href={sh.url} target="_blank" rel="noreferrer" className="mono" title={sh.url}>{sh.url.replace("https://", "")}</a></div>) : null; })()}
+                    </td>
                     <td className="mono muted">{s.root}</td>
                     <td style={{ whiteSpace: "nowrap", textAlign: "right" }}>
                       <ShareButton name={s.name} domain={s.domain} share={tun?.shares.find((x) => x.site === s.name)} run={run} busy={busy} />
@@ -472,6 +497,7 @@ function Tools({ snap, busy, run }: { snap: Snapshot; busy: Record<string, boole
   );
   return (
     <>
+      <MysqlImport snap={snap} run={run} busy={busy} />
       <PortsPanel run={run} busy={busy} />
       <div className="head"><div><h1>{t("Tools")}</h1><p>{t("HTTPS, startup and database import")}</p></div></div>
 
@@ -507,6 +533,7 @@ function Tools({ snap, busy, run }: { snap: Snapshot; busy: Record<string, boole
           </label>
           <button className="btn" disabled={!path} onClick={() => run("inspect", async () => setPlan(await invoke<ImportPlan>("import_inspect", { path })))}>{t("Inspect")}</button>
         </div>
+        <LaragonDataPick onPick={(p) => { setPath(p); setPlan(null); run("inspect", async () => setPlan(await invoke<ImportPlan>("import_inspect", { path: p }))); }} />
         {plan && (
           <div style={{ padding: "0 16px 16px", display: "grid", gap: 8 }}>
             <div className="muted">{plan.databases.length} databases … {plan.size_mb} MB … written by MySQL <span className="mono">{plan.server_version ?? "?"}</span> ? runs on <span className="mono">{plan.use_version ?? "no MySQL installed"}</span></div>
@@ -1062,20 +1089,37 @@ function TunnelSettings({ snap, run, busy }: { snap: Snapshot; run: Run; busy: R
 function ShareButton({ name, domain, share, run, busy }: { name: string; domain: string; share?: { url: string }; run: Run; busy: Record<string, boolean> }) {
   const k = "share-" + name;
   const [copied, setCopied] = useState(false);
+  const [ask, setAsk] = useState(false);
   if (share) return (
-    <span className="share-on">
-      <a href={share.url} target="_blank" rel="noreferrer" className="mono">{share.url.replace("https://", "")}</a>
-      <button className="icon-btn" title={t("Copy")} aria-label={t("Copy")} onClick={() => { navigator.clipboard.writeText(share.url); setCopied(true); setTimeout(() => setCopied(false), 1200); }}>
+    <>
+      <button className="icon-btn" title={t("Copy public URL")} aria-label={t("Copy public URL")} onClick={() => { navigator.clipboard.writeText(share.url); setCopied(true); setTimeout(() => setCopied(false), 1200); }}>
         <Icon d={copied ? "M5 12l5 5L20 7" : "M8 8h11v11H8zM5 16V5h11"} /></button>
-      <button className="icon-btn on" title={t("Stop sharing")} aria-label={t("Stop sharing")} onClick={() => run("unshare-" + name, () => invoke("site_unshare", { site: name }))}>
-        <Icon d="M7 18a5 5 0 1 1 .9-9.9A6 6 0 0 1 19 10a4 4 0 0 1-1 8zM9 13l6 0" /></button>
-    </span>
+      <button className="icon-btn on" title={t("Stop sharing")} aria-label={t("Stop sharing")} onClick={() => run("unshare-" + name, () => invoke("site_unshare", { site: name }), t("Sharing stopped"))}>
+        <Icon d="M7 18a5 5 0 1 1 .9-9.9A6 6 0 0 1 19 10a4 4 0 0 1-1 8zM9 13h6" /></button>
+    </>
   );
   return (
-    <button className="icon-btn" disabled={busy[k]} title={t("Share on the internet (Cloudflare Tunnel)")} aria-label={t("Share on the internet")}
-      onClick={() => run(k, () => invoke("site_share", { site: name, domain }), t("Public address ready"))}>
-      {busy[k] ? <span className="spin" /> : <Icon d="M7 18a5 5 0 1 1 .9-9.9A6 6 0 0 1 19 10a4 4 0 0 1-1 8zM12 15V9M9.5 11.5L12 9l2.5 2.5" />}
-    </button>
+    <>
+      <button className="icon-btn" disabled={busy[k]} title={t("Share on the internet (Cloudflare Tunnel)")} aria-label={t("Share on the internet")} onClick={() => setAsk(true)}>
+        {busy[k] ? <span className="spin" /> : <Icon d="M7 18a5 5 0 1 1 .9-9.9A6 6 0 0 1 19 10a4 4 0 0 1-1 8zM12 15V9M9.5 11.5L12 9l2.5 2.5" />}
+      </button>
+      {ask && (
+        <div className="modal-bg" onClick={() => setAsk(false)}>
+          <div className="modal" role="alertdialog" aria-modal="true" aria-labelledby={"share-" + name} onClick={(e) => e.stopPropagation()} style={{ textAlign: "left", whiteSpace: "normal" }}>
+            <div className="modal-head"><span id={"share-" + name}>{t("Make this site public?")}</span></div>
+            <div style={{ padding: "14px 18px", display: "grid", gap: 8, fontSize: 13 }}>
+              <div><b className="mono">{domain}</b></div>
+              <span>{t("Anyone with the link can open this site from the internet while sharing is on, including its admin pages and anything in its folder that the web server serves.")}</span>
+              <span className="muted">{t("Do not share sites with real customer data or default passwords. Stop sharing with the cloud button when you are done; quitting Wagon R also stops it.")}</span>
+            </div>
+            <div className="row" style={{ justifyContent: "flex-end", gap: 8, padding: "0 18px 16px" }}>
+              <button className="btn" autoFocus onClick={() => setAsk(false)}>{t("Cancel")}</button>
+              <button className="btn primary" onClick={() => { setAsk(false); run(k, () => invoke("site_share", { site: name, domain }), t("Public address ready")); }}>{t("Make public")}</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
   );
 }
 
@@ -1137,6 +1181,122 @@ function HomeCard({ snap, run }: { snap: Snapshot; run: Run }) {
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+interface FoundSrc { label: string; root: string; version?: string; port: number; running: boolean }
+interface ImpOutcome { db: string; ok: boolean; message: string }
+
+function MysqlImport({ snap, run, busy }: { snap: Snapshot; run: Run; busy: Record<string, boolean> }) {
+  const [found, setFound] = useState<FoundSrc[] | null>(null);
+  const [src, setSrc] = useState({ host: "127.0.0.1", port: 3306, user: "root", password: "" });
+  const [dbs, setDbs] = useState<string[] | null>(null);
+  const [pick, setPick] = useState<string[]>([]);
+  const [replace, setReplace] = useState(false);
+  const [ask, setAsk] = useState(false);
+  const [step, setStep] = useState("");
+  const [result, setResult] = useState<ImpOutcome[] | null>(null);
+  const mysqlUp = snap.services.some((x) => x.kind === "mysql" && x.state === "running");
+  const ownPort = snap.settings.ports.mysql;
+  useEffect(() => { invoke<FoundSrc[]>("mysql_sources").then((f) => { setFound(f); if (f[0]) setSrc((x) => ({ ...x, port: f[0].port })); }).catch(() => setFound([])); }, []);
+  useEffect(() => { const un = listen<string>("import-step", (e) => setStep(e.payload)); return () => { un.then((f) => f()); }; }, []);
+  const load = () => run("srcdbs", async () => { setResult(null); const d = await invoke<string[]>("mysql_source_dbs", { src }); setDbs(d); setPick(d); });
+  const go = () => { setAsk(false); run("mimport", async () => {
+    const r = await invoke<ImpOutcome[]>("mysql_import", { src, dbs: pick, replace }); setResult(r); setStep("");
+    const bad = r.filter((x) => !x.ok).length; if (bad) throw `${r.length - bad}/${r.length} ${t("imported")}`;
+  }, t("Databases imported")); };
+  return (
+    <div className="card">
+      <div className="title">{t("Import databases from Laragon / another MySQL")}</div>
+      <div style={{ padding: "12px 16px", display: "grid", gap: 12 }}>
+        <span className="muted" style={{ fontSize: 13 }}>{t("Copies databases with a live dump over a normal MySQL connection. The other stack's files and data folder are only read through MySQL, never changed, and Wagon R never starts or stops its server.")}</span>
+        {found && found.length > 0 && (
+          <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+            {found.map((f) => (
+              <button key={f.root} className={`btn sm ${src.port === f.port ? "primary" : ""}`} onClick={() => { setSrc({ ...src, host: "127.0.0.1", port: f.port }); setDbs(null); }}>
+                {f.label} · :{f.port} · {f.running ? t("running") : t("stopped")}
+              </button>
+            ))}
+          </div>
+        )}
+        {found && found.length === 0 && <span className="muted" style={{ fontSize: 12 }}>{t("No Laragon found. Enter the server below.")}</span>}
+        {found?.some((f) => f.port === src.port && !f.running) && <div className="msg warn">{t("That MySQL is not running. Start it in Laragon (Start All), then load the databases.")}</div>}
+        {src.port === ownPort && <div className="msg warn">{t("This is the same port as Wagon R's MySQL. If Laragon also uses it, stop one of them or change Wagon R's MySQL port in Settings → Ports.")}</div>}
+        <div className="form" style={{ padding: 0 }}>
+          <label>{t("Host")}<input className="mono" value={src.host} onChange={(e) => setSrc({ ...src, host: e.target.value.trim() })} /></label>
+          <label>{t("Port")}<input type="number" className="mono" value={src.port} onChange={(e) => setSrc({ ...src, port: Number(e.target.value) || 0 })} /></label>
+          <label>{t("User")}<input className="mono" value={src.user} onChange={(e) => setSrc({ ...src, user: e.target.value.trim() })} /></label>
+          <label>{t("Password")}<input type="password" className="mono" value={src.password} placeholder={t("empty")} autoComplete="off" onChange={(e) => setSrc({ ...src, password: e.target.value })} /></label>
+        </div>
+        <div className="row" style={{ gap: 8 }}>
+          <button className="btn" disabled={busy.srcdbs} onClick={load}>{busy.srcdbs ? t("Connecting…") : t("Load databases")}</button>
+          {!mysqlUp && <span className="muted" style={{ fontSize: 12 }}>{t("Start Wagon R's MySQL before importing.")}</span>}
+        </div>
+        {dbs && (dbs.length === 0 ? <div className="empty">{t("No user databases on that server.")}</div> : (
+          <>
+            <div className="row" style={{ justifyContent: "space-between" }}>
+              <b style={{ fontSize: 13 }}>{pick.length} / {dbs.length} {t("selected")}</b>
+              <span className="row" style={{ gap: 6 }}>
+                <button className="btn sm" onClick={() => setPick(dbs)}>{t("All")}</button>
+                <button className="btn sm" onClick={() => setPick([])}>{t("None")}</button>
+              </span>
+            </div>
+            <div className="exts" style={{ padding: 0 }}>
+              {dbs.map((d) => {
+                const r = result?.find((x) => x.db === d);
+                return (
+                  <label key={d} className={`ext ${pick.includes(d) ? "on" : ""}`} style={{ cursor: "pointer" }}>
+                    <span className="row" style={{ gap: 8, minWidth: 0 }}>
+                      <input type="checkbox" checked={pick.includes(d)} onChange={(e) => setPick(e.target.checked ? [...pick, d] : pick.filter((x) => x !== d))} />
+                      <span className="mono" style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{d}</span>
+                    </span>
+                    {r && <span style={{ fontSize: 11, color: r.ok ? "var(--accent)" : "var(--warn)" }} title={r.message}>{r.ok ? "✓ " + r.message : r.message.slice(0, 40)}</span>}
+                  </label>
+                );
+              })}
+            </div>
+            <label className="row" style={{ gap: 8, fontSize: 13 }}>
+              <input type="checkbox" checked={replace} onChange={(e) => setReplace(e.target.checked)} />
+              {t("Replace databases that already exist in Wagon R")}
+            </label>
+            <div className="row" style={{ gap: 10 }}>
+              <button className="btn primary" disabled={!pick.length || !mysqlUp || busy.mimport} onClick={() => replace ? setAsk(true) : go()}>
+                {busy.mimport ? (step || t("Importing…")) : `${t("Import")} ${pick.length} ${t("databases")}`}</button>
+              {busy.mimport && <span className="spin" />}
+            </div>
+          </>
+        ))}
+      </div>
+      {ask && (
+        <div className="modal-bg" onClick={() => setAsk(false)}>
+          <div className="modal" role="alertdialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head"><span>{t("Replace existing databases?")}</span></div>
+            <div style={{ padding: "14px 18px", fontSize: 13 }}>{t("Databases with the same name in Wagon R's MySQL are dropped and copied again from the source. The source is not changed.")}</div>
+            <div className="row" style={{ justifyContent: "flex-end", gap: 8, padding: "0 18px 16px" }}>
+              <button className="btn" autoFocus onClick={() => setAsk(false)}>{t("Cancel")}</button>
+              <button className="btn danger" onClick={go}>{t("Replace and import")}</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function LaragonDataPick({ onPick }: { onPick: (p: string) => void }) {
+  const [found, setFound] = useState<(FoundSrc & { datadir?: string })[]>([]);
+  useEffect(() => { invoke<(FoundSrc & { datadir?: string })[]>("mysql_sources").then(setFound).catch(() => {}); }, []);
+  const withData = found.filter((f) => f.datadir);
+  if (!withData.length) return null;
+  return (
+    <div className="row" style={{ gap: 8, flexWrap: "wrap", padding: "0 16px 12px" }}>
+      <span className="muted" style={{ fontSize: 12 }}>{t("Found")}:</span>
+      {withData.map((f) => (
+        <button key={f.root} className="btn sm" title={f.datadir} onClick={() => onPick(f.datadir!)}>
+          {f.label} · <span className="mono">{f.datadir}</span> {f.running && <span style={{ color: "var(--warn)" }}>· {t("MySQL running: stop it in Laragon first")}</span>}
+        </button>
+      ))}
     </div>
   );
 }

@@ -6,6 +6,7 @@ pub mod dbimport;
 pub mod discovery;
 pub mod downloader;
 pub mod logs;
+pub mod mysqlimport;
 pub mod phpext;
 pub mod ports;
 pub mod services;
@@ -380,6 +381,25 @@ async fn set_home(app: tauri::AppHandle, path: String, mode: String) -> R<String
 }
 
 #[tauri::command]
+async fn mysql_sources() -> Vec<mysqlimport::Found> {
+    tauri::async_runtime::spawn_blocking(mysqlimport::detect).await.unwrap_or_default()
+}
+
+#[tauri::command]
+async fn mysql_source_dbs(app: tauri::AppHandle, src: mysqlimport::Source) -> R<Vec<String>> {
+    let s = app.state::<App>().settings.lock().unwrap().clone();
+    tauri::async_runtime::spawn_blocking(move || mysqlimport::list(&s, &src)).await.map_err(e)?.map_err(e)
+}
+
+#[tauri::command]
+async fn mysql_import(app: tauri::AppHandle, src: mysqlimport::Source, dbs: Vec<String>, replace: bool) -> R<Vec<mysqlimport::Outcome>> {
+    let s = app.state::<App>().settings.lock().unwrap().clone();
+    let a = app.clone();
+    tauri::async_runtime::spawn_blocking(move || mysqlimport::import(&s, &src, &dbs, replace, |m| { let _ = a.emit("import-step", m); }))
+        .await.map_err(e)?.map_err(e)
+}
+
+#[tauri::command]
 async fn list_dbs(app: tauri::AppHandle) -> R<Vec<String>> {
     let s = app.state::<App>().settings.lock().unwrap().clone();
     tauri::async_runtime::spawn_blocking(move || sites::list_dbs(&s)).await.map_err(e)
@@ -461,6 +481,13 @@ async fn download(app: tauri::AppHandle, entry: downloader::Entry) -> R<String> 
     })
     .await
     .map_err(e)?
+}
+
+/// Opens an http(s) link in the default browser (anchors do nothing inside the webview).
+#[tauri::command]
+fn open_url(url: String) -> R<()> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) || url.contains('"') { return Err("not a web link".into()); }
+    std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", &url]).spawn().map(|_| ()).map_err(e)
 }
 
 #[tauri::command]
@@ -644,7 +671,7 @@ pub fn run() {
             snapshot, service, start_all, stop_all, set_version, save_settings, port_check, reload_sites,
             sync_hosts, log_list, log_tail, log_clear, catalog, download, open_path, config_test,
             install_missing, missing, ssl_status, ssl_enable, ssl_disable, autostart_get, autostart_set,
-            import_inspect, import_run, create_site, list_dbs, open_db, move_legacy, set_home, kill_pid, reset_reserved_ports, reveal_path, list_listeners, tunnel_status, tunnel_verify, site_share, site_unshare, php_exts, php_ext_set, php_ext_install, conf_get, conf_save
+            import_inspect, import_run, create_site, list_dbs, open_db, move_legacy, set_home, open_url, mysql_sources, mysql_source_dbs, mysql_import, kill_pid, reset_reserved_ports, reveal_path, list_listeners, tunnel_status, tunnel_verify, site_share, site_unshare, php_exts, php_ext_set, php_ext_install, conf_get, conf_save
         ])
         .setup(move |app| {
             build_tray(app)?;

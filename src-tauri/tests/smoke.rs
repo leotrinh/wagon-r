@@ -1,4 +1,4 @@
-﻿//! Real-service smoke tests, ignored by default. They use only Wagon R's own
+//! Real-service smoke tests, ignored by default. They use only Wagon R's own
 //! downloader and binaries â€” no other stack is needed.
 //!
 //!   set WAGONR_SMOKE_HOME=D:\path\.smoke      (kept between runs as a download cache)
@@ -321,4 +321,49 @@ fn h_quick_tunnel() {
     let _ = srv.kill();
     assert!(body.contains("wagon-tunnel-ok host=demo.test"), "{body}");
     let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Live import: dump a database from one MySQL server into Wagon R's MySQL.
+#[test]
+#[ignore]
+fn i_mysql_import_live() {
+    use wagon_r_lib::mysqlimport::{self, Source};
+    let cache = Settings::load(&cache_home()).unwrap();
+    let root = std::env::temp_dir().join(format!("wagonr-imp-{}", std::process::id()));
+    let mut s = Settings::load(&root.join("home")).unwrap();
+    s.extra_bin_roots = vec![cache.bin()];
+    s.ports.mysql = 13320;
+    let my = std::fs::read_dir(cache.bin().join("mysql")).unwrap().next().unwrap().unwrap().path().join("bin");
+    let start = |name: &str, port: u16| {
+        let d = root.join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        let st = std::process::Command::new(my.join("mysqld.exe")).arg("--initialize-insecure").arg(format!("--datadir={}", d.join("data").display())).status().unwrap();
+        assert!(st.success());
+        std::process::Command::new(my.join("mysqld.exe")).arg(format!("--datadir={}", d.join("data").display()))
+            .arg(format!("--port={port}")).arg("--mysqlx=OFF").arg("--bind-address=127.0.0.1").spawn().unwrap()
+    };
+    let mut a = start("src", 13319);
+    let mut b = start("dst", 13320);
+    std::thread::sleep(std::time::Duration::from_secs(8));
+    let sql = |port: u16, q: &str| { let o = std::process::Command::new(my.join("mysql.exe")).args(["-h127.0.0.1", "-uroot", &format!("-P{port}"), "-N", "-B", "-e", q]).output().unwrap(); assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr)); String::from_utf8_lossy(&o.stdout).trim().to_string() };
+    sql(13319, "CREATE DATABASE shop_demo; CREATE TABLE shop_demo.items (id INT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(50) CHARACTER SET utf8mb4); INSERT INTO shop_demo.items(name) VALUES (CONVERT(X'43C3A0207068C3AA' USING utf8mb4)),('Tea'),('Cake'); CREATE TABLE shop_demo.logs (n INT); CREATE TRIGGER shop_demo.t AFTER INSERT ON shop_demo.items FOR EACH ROW INSERT INTO shop_demo.logs VALUES (NEW.id);");
+    let src = Source { host: "127.0.0.1".into(), port: 13319, user: "root".into(), password: String::new() };
+    let dbs = mysqlimport::list(&s, &src).unwrap();
+    println!("source dbs: {dbs:?}");
+    assert_eq!(dbs, vec!["shop_demo".to_string()]);
+    let r = mysqlimport::import(&s, &src, &dbs, false, |m| println!("  {m}")).unwrap();
+    println!("result: {r:?}");
+    assert!(r[0].ok);
+    assert_eq!(sql(13320, "SELECT HEX(GROUP_CONCAT(name ORDER BY id)) FROM shop_demo.items"), sql(13319, "SELECT HEX(GROUP_CONCAT(name ORDER BY id)) FROM shop_demo.items"));
+    assert_eq!(sql(13320, "SELECT HEX(name) FROM shop_demo.items WHERE id=1"), "43C3A0207068C3AA");
+    assert_eq!(sql(13320, "SELECT COUNT(*) FROM information_schema.triggers WHERE trigger_schema='shop_demo'"), "1");
+    // second run without replace skips
+    let r = mysqlimport::import(&s, &src, &dbs, false, |_| {}).unwrap();
+    assert!(!r[0].ok && r[0].message.contains("skipped"));
+    // own MySQL as source is refused
+    let own = Source { port: 13320, ..src.clone() };
+    assert!(mysqlimport::list(&s, &own).is_err());
+    let _ = a.kill(); let _ = b.kill(); let _ = a.wait(); let _ = b.wait();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let _ = std::fs::remove_dir_all(&root);
 }
