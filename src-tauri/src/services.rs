@@ -52,6 +52,8 @@ pub fn port_of(s: &Settings, k: Kind) -> u16 {
         Kind::Php => s.ports.php_fcgi,
         Kind::Redis => s.ports.redis,
         Kind::Mailpit => s.ports.mailpit_ui,
+        Kind::Postgres => s.ports.postgres,
+        Kind::Mongodb => s.ports.mongodb,
     }
 }
 
@@ -273,7 +275,7 @@ pub fn config_test(s: &Settings, k: Kind) -> anyhow::Result<String> {
             let f = render_php(s, &i)?;
             quiet(Command::new(i.path.join("php.exe")).arg("-c").arg(&f).arg("-v")).output()?
         }
-        Kind::Mysql | Kind::Redis | Kind::Mailpit => return Ok("ok".into()),
+        Kind::Mysql | Kind::Postgres | Kind::Mongodb | Kind::Redis | Kind::Mailpit => return Ok("ok".into()),
     };
     let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     if !out.status.success() {
@@ -395,6 +397,26 @@ impl Manager {
                 cmd.arg("--listen").arg(format!("127.0.0.1:{port}")).arg("--smtp").arg(format!("127.0.0.1:{smtp}"))
                     .arg("--database").arg(data.join("mailpit.db")).current_dir(&i.path);
             }
+            Kind::Postgres => {
+                let data = postgres_datadir(s, &i);
+                if !data.join("PG_VERSION").is_file() {
+                    fs::create_dir_all(&data)?;
+                    let out = quiet(Command::new(i.path.join("bin/initdb.exe")).arg("-D").arg(&data)
+                        .args(["-U", "postgres", "-A", "trust", "-E", "UTF8", "--locale=C"])).output()?;
+                    if !out.status.success() {
+                        bail!("postgres initdb failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+                    }
+                }
+                // both loopbacks so "localhost" never waits for an IPv6 attempt
+                cmd.arg("-D").arg(&data).arg("-p").arg(port.to_string()).args(["-c", "listen_addresses=127.0.0.1,::1"])
+                    .arg("-c").arg(format!("log_directory={}", fwd(&s.logs()))).current_dir(&i.path);
+            }
+            Kind::Mongodb => {
+                let data = s.data().join("mongodb");
+                fs::create_dir_all(&data)?;
+                cmd.arg("--dbpath").arg(&data).arg("--port").arg(port.to_string()).args(["--bind_ip", "127.0.0.1,::1", "--ipv6"])
+                    .arg("--logpath").arg(s.logs().join("mongodb.log")).arg("--logappend").current_dir(&i.path);
+            }
             Kind::Mysql => {
                 let f = render_mysql(s, &i)?;
                 let data = mysql_datadir(s, &i);
@@ -463,6 +485,12 @@ impl Manager {
         self.errors.remove(&k);
         if k == Kind::Php { self.kill_php_extra(); }
         let Some(mut r) = self.procs.remove(&k) else { return Ok(()) };
+        if k == Kind::Postgres {
+            if let Some(i) = discovery::selected(s, k) {
+                let _ = quiet(Command::new(i.path.join("bin/pg_ctl.exe")).arg("stop").arg("-D").arg(postgres_datadir(s, &i)).args(["-m", "fast", "-w", "-t", "15"])).output();
+                if matches!(r.child.try_wait(), Ok(Some(_))) || r.child.wait().is_ok() { return Ok(()); }
+            }
+        }
         if k == Kind::Mysql {
             if let Some(i) = discovery::selected(s, k) {
                 let admin = i.path.join("bin/mysqladmin.exe");
@@ -539,4 +567,11 @@ pub fn exit_message(ran_secs: u64, code: Option<i32>) -> String {
         Some(c) => format!("exited right after start (exit code {c}); open the log to see why"),
         None => "exited; open the log to see why".into(),
     }
+}
+
+/// PostgreSQL data folder: <data>/postgres-<major> (a major upgrade needs pg_upgrade, so
+/// each major keeps its own cluster).
+pub fn postgres_datadir(s: &Settings, i: &Install) -> PathBuf {
+    let major = discovery::version_key(&i.version).first().copied().unwrap_or(0);
+    s.data().join(format!("postgres-{major}"))
 }

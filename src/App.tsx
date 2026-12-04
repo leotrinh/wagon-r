@@ -4,7 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { t, setLang, type Lang } from "./i18n";
 
-type Kind = "apache" | "nginx" | "php" | "mysql" | "redis" | "mailpit";
+type Kind = "apache" | "nginx" | "php" | "mysql" | "postgres" | "mongodb" | "redis" | "mailpit";
 type State = "stopped" | "running" | "error" | "missing";
 interface PortInfo { port: number; free: boolean; pid?: number; process?: string; path?: string; reserved?: [number, number] }
 interface Status { kind: Kind; state: State; version?: string; port: number; pid?: number; message?: string; conflict?: PortInfo }
@@ -12,7 +12,7 @@ interface Install { kind: Kind; version: string; path: string; source: string }
 interface Site { name: string; domain: string; root: string }
 interface Settings {
   www?: string | null; extra_bin_roots: string[]; tld: string;
-  ports: { http: number; nginx: number; mysql: number; php_fcgi: number; https: number; nginx_https: number; redis: number; mailpit_smtp: number; mailpit_ui: number };
+  ports: { http: number; nginx: number; mysql: number; php_fcgi: number; https: number; nginx_https: number; redis: number; mailpit_smtp: number; mailpit_ui: number; postgres: number; mongodb: number };
   versions: Record<Kind, string | null>; start_all: string[]; theme: string;
   ssl: boolean; start_all_on_launch: boolean; close_to_tray: boolean; lang: string;
   php_ini: Record<string, string>; php_ext?: string[] | null;
@@ -20,9 +20,9 @@ interface Settings {
 interface Snapshot { settings: Settings; home: string; www: string; services: Status[]; installs: Install[]; sites: Site[]; legacy?: string | null; home_source: "env" | "portable" | "pointer" | "unset"; suggested_home: string; pointer_file: string }
 interface Entry { kind: Kind; version: string; url: string; note?: string }
 
-const LABEL: Record<Kind, string> = { apache: "Apache", nginx: "Nginx", php: "PHP (FastCGI)", mysql: "MySQL", redis: "Redis", mailpit: "Mailpit" };
-const ALL_KINDS: Kind[] = ["apache", "nginx", "php", "mysql", "redis", "mailpit"];
-type Tab = "dashboard" | "services" | "sites" | "config" | "logs" | "tools" | "downloads" | "settings";
+const LABEL: Record<Kind, string> = { apache: "Apache", nginx: "Nginx", php: "PHP (FastCGI)", mysql: "MySQL", postgres: "PostgreSQL", mongodb: "MongoDB", redis: "Redis", mailpit: "Mailpit" };
+const ALL_KINDS: Kind[] = ["apache", "nginx", "php", "mysql", "postgres", "mongodb", "redis", "mailpit"];
+type Tab = "dashboard" | "services" | "sites" | "config" | "logs" | "tools" | "runtimes" | "downloads" | "settings";
 
 const Icon = ({ d }: { d: string }) => (
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d={d} /></svg>
@@ -34,6 +34,7 @@ const ICONS: Record<Tab, string> = {
   logs: "M5 4h14v16H5zM8 8h8M8 12h8M8 16h5",
   config: "M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0M14 4v4M8 10v4M16 16v4",
   tools: "M14 7l3-3 3 3-3 3M17 4v0M4 20l9-9M12 4a4 4 0 0 0 5 5M4 4l4 4",
+  runtimes: "M8 6l-5 6 5 6M16 6l5 6-5 6M13 4l-2 16",
   downloads: "M12 4v11M7 10l5 5 5-5M5 20h14",
   settings: "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19 12l2-1-2-4-2 1-2-1V4h-4v3l-2 1-2-1-2 4 2 1v0l-2 1 2 4 2-1 2 1v3h4v-3l2-1 2 1 2-4z",
 };
@@ -134,6 +135,7 @@ export default function App() {
             {tab === "logs" && <Logs />}
             {tab === "config" && <Config snap={snap} busy={busy} run={run} />}
             {tab === "tools" && <Tools snap={snap} busy={busy} run={run} />}
+            {tab === "runtimes" && <Runtimes run={run} busy={busy} />}
             {tab === "downloads" && <Downloads snap={snap} run={run} busy={busy} />}
           </>
         )}
@@ -149,7 +151,7 @@ type Run = (key: string, fn: () => Promise<unknown>, okText?: string) => Promise
 
 type ProcUse = { key: Kind; mem: number; cpu: number; procs: number };
 type Metrics = { total: number; avail: number; load: number; services: ProcUse[] };
-const COLORS: Record<Kind, string> = { apache: "#f97316", nginx: "#22c55e", php: "#818cf8", mysql: "#38bdf8", redis: "#f43f5e", mailpit: "#eab308" };
+const COLORS: Record<Kind, string> = { apache: "#f97316", nginx: "#22c55e", php: "#818cf8", mysql: "#38bdf8", redis: "#f43f5e", mailpit: "#eab308", postgres: "#336791", mongodb: "#13aa52" };
 const HIST = 60;
 function fmtMem(b: number) { return b >= 1 << 30 ? `${(b / 2 ** 30).toFixed(1)} GB` : `${Math.round(b / 2 ** 20)} MB`; }
 
@@ -573,6 +575,8 @@ function SettingsView({ snap, run, section }: { snap: Snapshot; run: Run; sectio
           {PortField({ k: "redis", label: "Redis" })}
           {PortField({ k: "mailpit_smtp", label: "Mailpit SMTP" })}
           {PortField({ k: "mailpit_ui", label: "Mailpit web UI" })}
+          {PortField({ k: "postgres", label: "PostgreSQL" })}
+          {PortField({ k: "mongodb", label: "MongoDB" })}
         </div>
       </div>}
       {section === "general" && <HomeCard snap={snap} run={run} />}
@@ -1501,5 +1505,96 @@ function DomainCard({ snap, run }: { snap: Snapshot; run: Run }) {
         </div>
       )}
     </div>
+  );
+}
+
+type RtLang = { lang: "node" | "python"; installed: string[]; active?: string | null; path_hit?: string | null };
+type RtState = { shims: string; on_path: boolean; langs: RtLang[] };
+const RT_NAME = { node: "Node.js", python: "Python" } as const;
+const RT_TOOLS = { node: "node · npm · npx · corepack", python: "python · python3 · pip · pip3" } as const;
+
+function Runtimes({ run, busy }: { run: Run; busy: Record<string, boolean> }) {
+  const [st, setSt] = useState<RtState | null>(null);
+  const [avail, setAvail] = useState<Record<string, { version: string; label: string }[]>>({});
+  const [askPath, setAskPath] = useState(false);
+  const [prog, setProg] = useState<Record<string, number>>({});
+  const load = () => invoke<RtState>("rt_state").then(setSt).catch(() => {});
+  useEffect(() => {
+    load();
+    for (const l of ["node", "python"]) invoke<{ version: string; label: string }[]>("rt_available", { lang: l }).then((a) => setAvail((x) => ({ ...x, [l]: a }))).catch(() => {});
+    const un = listen<{ version: string; done: number; total: number }>("download-progress", (e) => setProg((x) => ({ ...x, [e.payload.version]: e.payload.total ? Math.round((e.payload.done / e.payload.total) * 100) : 0 })));
+    return () => { un.then((f) => f()); };
+  }, []);
+  const act = (key: string, fn: () => Promise<unknown>, ok?: string) => run(key, async () => { await fn(); await load(); }, ok);
+  return (
+    <>
+      <div className="head"><div><h1>{t("Runtimes")}</h1><p>{t("Several Node.js and Python versions side by side; switch the active one in a click.")}</p></div></div>
+      {st && (
+        <div className="card" style={{ padding: "12px 16px", display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap", borderColor: st.on_path ? undefined : "var(--warn)" }}>
+          <div style={{ flex: "1 1 320px", fontSize: 13 }}>
+            {st.on_path ? <>✓ {t("Terminals use the active versions")} <span className="muted">({t("shims in")} <span className="mono">{st.shims}</span>)</span></>
+              : <>{t("To use these versions in a terminal, add Wagon R's shims folder to your PATH.")} <span className="muted mono">{st.shims}</span></>}
+          </div>
+          {!st.on_path && <button className="btn primary" onClick={() => setAskPath(true)}>{t("Add to PATH")}</button>}
+        </div>
+      )}
+      <div className="rt-grid">
+        {(st?.langs ?? []).map((l) => {
+          const list = avail[l.lang] ?? [];
+          return (
+            <div key={l.lang} className="card">
+              <div className="title row" style={{ justifyContent: "space-between" }}>
+                <span>{RT_NAME[l.lang]}</span>
+                <span className="muted" style={{ fontWeight: 400, fontSize: 12 }}>{RT_TOOLS[l.lang]}</span>
+              </div>
+              <div style={{ padding: "10px 16px 14px", display: "grid", gap: 10 }}>
+                {l.path_hit && st?.on_path && <div className="msg warn" style={{ fontSize: 12 }}>{t("Another install comes first on PATH:")} <span className="mono">{l.path_hit}</span></div>}
+                {l.installed.length === 0 && <div className="muted" style={{ fontSize: 13 }}>{t("No version installed yet.")}</div>}
+                {l.installed.map((v) => (
+                  <div key={v} className="rt-row">
+                    <span className={`dot ${l.active === v ? "running" : "stopped"}`} />
+                    <span className="num" style={{ fontWeight: 600 }}>{v}</span>
+                    {l.active === v ? <span className="badge running">{t("active")}</span> : <span />}
+                    <div className="row" style={{ gap: 6, justifyContent: "flex-end" }}>
+                      {l.active !== v && <button className="btn sm" disabled={busy[`rt${l.lang}`]} onClick={() => act(`rt${l.lang}`, () => invoke("rt_use", { lang: l.lang, version: v }), `${RT_NAME[l.lang]} ${v}`)}>{t("Use")}</button>}
+                      <button className="btn sm ghost" disabled={busy[`rt${l.lang}`]} onClick={() => act(`rt${l.lang}`, () => invoke("rt_remove", { lang: l.lang, version: v }))}>{t("Remove")}</button>
+                    </div>
+                  </div>
+                ))}
+                <div className="tile-l" style={{ marginTop: 4 }}>{t("Install another version")}</div>
+                <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                  {list.length === 0 && <span className="muted" style={{ fontSize: 12 }}>{t("Loading the official release list…")}</span>}
+                  {list.filter((a) => !l.installed.includes(a.version)).map((a) => {
+                    const key = `rti-${l.lang}-${a.version}`;
+                    const pc = prog[`${l.lang}-${a.version}`];
+                    return (
+                      <button key={a.version} className="btn sm" disabled={!!busy[key]} title={t("Download & install")}
+                        onClick={() => act(key, () => invoke("rt_install", { lang: l.lang, version: a.version }), `${RT_NAME[l.lang]} ${a.version} ${t("installed")}`)}>
+                        {busy[key] ? `${a.version} · ${pc ?? 0}%` : <>+ {a.version} <span className="muted">· {a.label}</span></>}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+      {askPath && st && (
+        <div className="modal-bg" onClick={() => setAskPath(false)}>
+          <div className="modal" role="alertdialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head"><span>{t("Add to your PATH?")}</span></div>
+            <div style={{ padding: "14px 18px", display: "grid", gap: 8, fontSize: 13 }}>
+              <span className="mono">{st.shims}</span>
+              <span className="muted">{t("Wagon R puts this folder first in your user PATH (no admin needed). New terminals then run the active Node.js / Python; switching versions here takes effect at once. Already open terminals must be reopened. You can remove it any time in Windows → Environment Variables.")}</span>
+            </div>
+            <div className="row" style={{ justifyContent: "flex-end", gap: 8, padding: "0 18px 16px" }}>
+              <button className="btn" autoFocus onClick={() => setAskPath(false)}>{t("Cancel")}</button>
+              <button className="btn primary" onClick={() => { setAskPath(false); act("rtpath", () => invoke("rt_add_path"), t("Added to PATH")); }}>{t("Add to PATH")}</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
   );
 }

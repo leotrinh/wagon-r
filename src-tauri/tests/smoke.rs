@@ -402,3 +402,79 @@ fn j_php_pool_parallel() {
     std::thread::sleep(std::time::Duration::from_secs(1));
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// PostgreSQL + MongoDB: install from the catalog (into the smoke cache), init, start, query, stop.
+#[test]
+#[ignore]
+fn k_postgres_mongodb() {
+    let cache = Settings::load(&cache_home()).unwrap();
+    for kind in ["postgres", "mongodb"] {
+        let k = Kind::parse(kind).unwrap();
+        if wagon_r_lib::discovery::selected(&cache, k).is_none() {
+            let e = downloader::catalog().into_iter().find(|e| e.kind == kind).unwrap();
+            println!("installing {} …", e.version);
+            downloader::install(&cache, &e, |_, _| {}).unwrap();
+        }
+    }
+    let home = std::env::temp_dir().join(format!("wagonr-pgmongo-{}", std::process::id()));
+    let mut s = Settings::load(&home).unwrap();
+    s.extra_bin_roots = vec![cache.bin()];
+    s.ports.postgres = 15433;
+    s.ports.mongodb = 27018;
+    s.save().unwrap();
+    let mut m = Manager::default();
+    for k in [Kind::Postgres, Kind::Mongodb] {
+        let r = m.start(&s, k);
+        println!("start {k:?}: {r:?}");
+        r.unwrap();
+        assert_eq!(m.status(&s, k).state, State::Running);
+    }
+    let pg = wagon_r_lib::discovery::selected(&s, Kind::Postgres).unwrap();
+    let out = std::process::Command::new(pg.path.join("bin/psql.exe"))
+        .args(["-h", "localhost", "-p", "15433", "-U", "postgres", "-tA", "-c", "CREATE DATABASE shop", "-c", "SELECT 'pg-ok ' || version()"]).output().unwrap();
+    let txt = String::from_utf8_lossy(&out.stdout).to_string();
+    println!("psql: {} {}", txt.trim(), String::from_utf8_lossy(&out.stderr).trim());
+    assert!(txt.contains("pg-ok PostgreSQL"));
+    // MongoDB speaks its own protocol; an open port + the log line is enough here.
+    assert!(TcpStream::connect(("127.0.0.1", 27018)).is_ok());
+    let log = std::fs::read_to_string(s.logs().join("mongodb.log")).unwrap_or_default();
+    assert!(log.contains("Waiting for connections"), "mongod log: {}", &log[log.len().saturating_sub(400)..]);
+    for k in [Kind::Postgres, Kind::Mongodb] { m.stop(&s, k).unwrap(); }
+    assert!(TcpStream::connect(("127.0.0.1", 15433)).is_err());
+    // restart keeps the cluster
+    m.start(&s, Kind::Postgres).unwrap();
+    let out = std::process::Command::new(pg.path.join("bin/psql.exe"))
+        .args(["-h", "127.0.0.1", "-p", "15433", "-U", "postgres", "-tAc", "SELECT datname FROM pg_database WHERE datname='shop'"]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "shop");
+    m.stop_all(&s);
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Node.js + Python manager: official lists, install, shims, pip.
+#[test]
+#[ignore]
+fn l_runtimes() {
+    use wagon_r_lib::rt;
+    let home = std::env::temp_dir().join(format!("wagonr-rt-{}", std::process::id()));
+    let mut s = Settings::load(&home).unwrap();
+    for lang in ["node", "python"] {
+        let a = rt::available(lang).unwrap();
+        println!("{lang} available: {:?}", a.iter().map(|x| format!("{} ({})", x.version, x.label)).collect::<Vec<_>>());
+        let pick = if lang == "node" { a.iter().find(|x| x.label.starts_with("LTS")).unwrap() } else { &a[1] };
+        rt::install(&s, lang, &pick.version, |_, _| {}).unwrap();
+        if lang == "node" { s.runtimes.node = Some(pick.version.clone()) } else { s.runtimes.python = Some(pick.version.clone()) }
+    }
+    rt::write_shims(&s).unwrap();
+    let run = |cmd: &str, args: &[&str]| {
+        let o = std::process::Command::new("cmd").arg("/C").arg(rt::shims(&s).join(format!("{cmd}.cmd"))).args(args).output().unwrap();
+        format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)).trim().to_string()
+    };
+    let nv = run("node", &["-v"]); let npm = run("npm", &["-v"]);
+    let pv = run("python", &["--version"]); let pip = run("pip", &["--version"]);
+    println!("node {nv} | npm {npm} | {pv} | {pip}");
+    assert!(nv.starts_with('v') && !npm.is_empty() && pv.starts_with("Python 3") && pip.starts_with("pip "));
+    let st = rt::state(&s);
+    assert!(st.langs.iter().all(|l| l.installed.len() == 1 && l.active.is_some()));
+    let _ = std::fs::remove_dir_all(&home);
+}

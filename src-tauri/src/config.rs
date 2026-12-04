@@ -23,11 +23,13 @@ pub struct Ports {
     pub redis: u16,
     pub mailpit_smtp: u16,
     pub mailpit_ui: u16,
+    pub postgres: u16,
+    pub mongodb: u16,
 }
 
 impl Default for Ports {
     fn default() -> Self {
-        Ports { http: 80, nginx: 8080, mysql: 3306, php_fcgi: 9071, https: 443, nginx_https: 8443, redis: 6379, mailpit_smtp: 1025, mailpit_ui: 8025 }
+        Ports { http: 80, nginx: 8080, mysql: 3306, php_fcgi: 9071, https: 443, nginx_https: 8443, redis: 6379, mailpit_smtp: 1025, mailpit_ui: 8025, postgres: 5432, mongodb: 27017 }
     }
 }
 
@@ -40,6 +42,8 @@ pub struct Versions {
     pub nginx: Option<String>,
     pub redis: Option<String>,
     pub mailpit: Option<String>,
+    pub postgres: Option<String>,
+    pub mongodb: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -52,6 +56,8 @@ pub struct Settings {
     /// Extra read-only folders laid out as `<root>/<kind>/<version>` that are
     /// scanned for binaries. Wagon R never writes inside them.
     pub extra_bin_roots: Vec<PathBuf>,
+    /// Active Node.js / Python versions (shims in <home>/bin/shims).
+    pub runtimes: crate::rt::Active,
     pub tld: String,
     pub ports: Ports,
     pub versions: Versions,
@@ -80,6 +86,7 @@ impl Default for Settings {
             home: PathBuf::new(),
             www: None,
             extra_bin_roots: vec![],
+            runtimes: Default::default(),
             tld: "wgt".into(),
             ports: Ports::default(),
             versions: Versions::default(),

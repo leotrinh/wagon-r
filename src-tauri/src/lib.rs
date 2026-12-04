@@ -6,6 +6,7 @@ pub mod dbimport;
 pub mod discovery;
 pub mod downloader;
 pub mod logs;
+pub mod rt;
 pub mod metrics;
 pub mod mysqlimport;
 pub mod phpext;
@@ -123,7 +124,7 @@ async fn set_version(app: tauri::AppHandle, name: String, version: String) -> R<
         let st = app.state::<App>();
         let s = {
             let mut s = st.settings.lock().unwrap();
-            let slot = match k { Kind::Apache => &mut s.versions.apache, Kind::Mysql => &mut s.versions.mysql, Kind::Php => &mut s.versions.php, Kind::Nginx => &mut s.versions.nginx, Kind::Redis => &mut s.versions.redis, Kind::Mailpit => &mut s.versions.mailpit };
+            let slot = match k { Kind::Apache => &mut s.versions.apache, Kind::Mysql => &mut s.versions.mysql, Kind::Php => &mut s.versions.php, Kind::Nginx => &mut s.versions.nginx, Kind::Redis => &mut s.versions.redis, Kind::Mailpit => &mut s.versions.mailpit, Kind::Postgres => &mut s.versions.postgres, Kind::Mongodb => &mut s.versions.mongodb };
             *slot = Some(version);
             s.save().map_err(e)?;
             s.clone()
@@ -451,6 +452,63 @@ async fn metrics(app: tauri::AppHandle) -> metrics::Metrics {
 }
 
 #[tauri::command]
+async fn rt_state(app: tauri::AppHandle) -> rt::State {
+    let s = app.state::<App>().settings.lock().unwrap().clone();
+    tauri::async_runtime::spawn_blocking(move || rt::state(&s)).await.unwrap()
+}
+
+#[tauri::command]
+async fn rt_available(lang: String) -> R<Vec<rt::Available>> {
+    tauri::async_runtime::spawn_blocking(move || rt::available(&lang).map_err(e)).await.map_err(e)?
+}
+
+/// Install a runtime version; the first one installed becomes active.
+#[tauri::command]
+async fn rt_install(app: tauri::AppHandle, lang: String, version: String) -> R<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let s = app.state::<App>().settings.lock().unwrap().clone();
+        let (a2, v) = (app.clone(), format!("{lang}-{version}"));
+        rt::install(&s, &lang, &version, move |done, total| {
+            if done % (1 << 20) < 262_144 || done == total {
+                let _ = a2.emit("download-progress", Progress { version: v.clone(), done, total });
+            }
+        }).map_err(e)?;
+        let st = app.state::<App>();
+        let mut cur = st.settings.lock().unwrap();
+        let slot = if lang == "node" { &mut cur.runtimes.node } else { &mut cur.runtimes.python };
+        if slot.is_none() { *slot = Some(version); }
+        cur.save().map_err(e)?;
+        rt::write_shims(&cur).map_err(e)
+    }).await.map_err(e)?
+}
+
+#[tauri::command]
+fn rt_use(app: State<App>, lang: String, version: String) -> R<()> {
+    let mut cur = app.settings.lock().unwrap();
+    if !rt::installed(&cur, &lang).contains(&version) { return Err(format!("{lang} {version} is not installed")); }
+    if lang == "node" { cur.runtimes.node = Some(version) } else { cur.runtimes.python = Some(version) }
+    cur.save().map_err(e)?;
+    rt::write_shims(&cur).map_err(e)
+}
+
+#[tauri::command]
+fn rt_remove(app: State<App>, lang: String, version: String) -> R<()> {
+    let mut cur = app.settings.lock().unwrap();
+    rt::remove(&cur, &lang, &version).map_err(e)?;
+    let slot = if lang == "node" { &mut cur.runtimes.node } else { &mut cur.runtimes.python };
+    if slot.as_deref() == Some(version.as_str()) { *slot = None; }
+    cur.save().map_err(e)?;
+    rt::write_shims(&cur).map_err(e)
+}
+
+#[tauri::command]
+fn rt_add_path(app: State<App>) -> R<()> {
+    let s = app.settings.lock().unwrap().clone();
+    rt::write_shims(&s).map_err(e)?;
+    rt::add_to_path(&s).map_err(e)
+}
+
+#[tauri::command]
 async fn list_dbs(app: tauri::AppHandle) -> R<Vec<String>> {
     let s = app.state::<App>().settings.lock().unwrap().clone();
     tauri::async_runtime::spawn_blocking(move || sites::list_dbs(&s)).await.map_err(e)
@@ -706,7 +764,7 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
 
 fn start_all_inner(s: &Settings, m: &mut services::Manager) -> Vec<String> {
     let mut order: Vec<Kind> = s.start_all.iter().filter_map(|n| Kind::parse(n)).collect();
-    order.sort_by_key(|k| match k { Kind::Php => 0, Kind::Mysql | Kind::Redis | Kind::Mailpit => 1, _ => 2 });
+    order.sort_by_key(|k| match k { Kind::Php => 0, Kind::Mysql | Kind::Postgres | Kind::Mongodb | Kind::Redis | Kind::Mailpit => 1, _ => 2 });
     order.into_iter().filter_map(|k| m.start(s, k).err().map(|x| format!("{}: {x:#}", k.id()))).collect()
 }
 
@@ -722,7 +780,7 @@ pub fn run() {
             snapshot, service, start_all, stop_all, set_version, save_settings, port_check, reload_sites,
             sync_hosts, log_list, log_tail, log_clear, catalog, download, open_path, config_test,
             install_missing, missing, ssl_status, ssl_enable, ssl_disable, autostart_get, autostart_set,
-            import_inspect, import_run, create_site, list_dbs, open_db, move_legacy, set_home, open_url, set_tld, metrics, mysql_sources, mysql_source_dbs, mysql_import, kill_pid, reset_reserved_ports, reveal_path, list_listeners, tunnel_status, tunnel_verify, site_share, site_unshare, php_exts, php_ext_set, php_ext_install, conf_get, conf_save
+            import_inspect, import_run, create_site, list_dbs, open_db, move_legacy, set_home, open_url, set_tld, metrics, rt_state, rt_available, rt_install, rt_use, rt_remove, rt_add_path, mysql_sources, mysql_source_dbs, mysql_import, kill_pid, reset_reserved_ports, reveal_path, list_listeners, tunnel_status, tunnel_verify, site_share, site_unshare, php_exts, php_ext_set, php_ext_install, conf_get, conf_save
         ])
         .setup(move |app| {
             build_tray(app)?;

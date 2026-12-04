@@ -238,3 +238,7 @@ body { font-feature-settings: "cv11", "ss01", "tnum"; }
 .lg[role=button] { cursor: pointer; border-radius: 6px; padding: 2px 4px; margin: 0 -4px; }
 .lg[role=button]:hover { background: var(--bg); }
 .dash2 .card { display: flex; flex-direction: column; }
+
+.rt-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr)); gap: 12px; margin-top: 12px; }
+.rt-row { display: grid; grid-template-columns: 10px auto auto 1fr; gap: 10px; align-items: center; padding: 6px 0; border-bottom: 1px solid var(--border); }
+.rt-row:last-of-type { border-bottom: 0; }
