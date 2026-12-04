@@ -440,9 +440,9 @@ async fn set_tld(app: tauri::AppHandle, tld: String) -> R<TldResult> {
 async fn metrics(app: tauri::AppHandle) -> metrics::Metrics {
     tauri::async_runtime::spawn_blocking(move || {
         let st = app.state::<App>();
-        let roots: Vec<(String, u32)> = {
+        let roots: Vec<(String, Vec<u32>)> = {
             let mut m = st.manager.lock().unwrap();
-            Kind::ALL.iter().filter_map(|k| { let p = m.pid(*k)?; Some((serde_json::to_value(k).ok()?.as_str()?.to_string(), p)) }).collect()
+            Kind::ALL.iter().filter_map(|k| { let p = m.pids(*k); if p.is_empty() { return None; } Some((serde_json::to_value(k).ok()?.as_str()?.to_string(), p)) }).collect()
         };
         metrics::sample(&roots)
     })

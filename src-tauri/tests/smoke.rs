@@ -367,3 +367,38 @@ fn i_mysql_import_live() {
     std::thread::sleep(std::time::Duration::from_secs(2));
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// PHP worker pool: 8 slow requests at once finish in about the time of one.
+#[test]
+#[ignore]
+fn j_php_pool_parallel() {
+    let cache = Settings::load(&cache_home()).unwrap();
+    let home = std::env::temp_dir().join(format!("wagonr-pool-{}", std::process::id()));
+    let mut s = Settings::load(&home).unwrap();
+    s.extra_bin_roots = vec![cache.bin()];
+    s.ports.http = 18091;
+    s.ports.nginx = 18092;
+    s.ports.php_fcgi = 19271;
+    std::fs::create_dir_all(s.www().join("demo")).unwrap();
+    std::fs::write(s.www().join("demo/slow.php"), "<?php usleep(1000000); echo 'pid=' . getmypid() . ' opc=' . (int)(opcache_get_status(false)['opcache_enabled'] ?? 0);").unwrap();
+    s.save().unwrap();
+    let mut m = Manager::default();
+    for k in [Kind::Php, Kind::Apache, Kind::Nginx] { m.start(&s, k).unwrap(); }
+    println!("php workers: {:?}", m.pids(Kind::Php));
+    for port in [18091u16, 18092] {
+        let t = std::time::Instant::now();
+        let hs: Vec<_> = (0..8).map(|_| std::thread::spawn(move || http_get(port, "demo.wgt", "/slow.php"))).collect();
+        let outs: Vec<String> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+        let secs = t.elapsed().as_secs_f32();
+        let mut pids: Vec<String> = outs.iter().filter_map(|o| o.split("pid=").nth(1).map(|x| x.split(' ').next().unwrap().to_string())).collect();
+        pids.sort(); pids.dedup();
+        println!("port {port}: 8 x sleep(1) took {secs:.2}s over {} workers; sample: {}", pids.len(), outs[0].lines().last().unwrap_or(""));
+        assert!(outs.iter().all(|o| o.contains("pid=")), "{:?}", outs[0]);
+        assert!(secs < 3.5, "{secs}");
+        assert!(pids.len() >= 4);
+    }
+    m.stop_all(&s);
+    assert!(m.pids(Kind::Php).is_empty());
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let _ = std::fs::remove_dir_all(&home);
+}

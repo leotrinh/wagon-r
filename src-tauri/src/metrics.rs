@@ -107,7 +107,7 @@ fn last() -> &'static Mutex<HashMap<String, (Instant, u64)>> {
 
 /// Sample the given services (key, root pid).
 #[cfg(windows)]
-pub fn sample(roots: &[(String, u32)]) -> Metrics {
+pub fn sample(roots: &[(String, Vec<u32>)]) -> Metrics {
     use win::*;
     let mut m = MSX { len: std::mem::size_of::<MSX>() as u32, ..Default::default() };
     unsafe { GlobalMemoryStatusEx(&mut m); }
@@ -115,8 +115,9 @@ pub fn sample(roots: &[(String, u32)]) -> Metrics {
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) as f64;
     let mut prev = last().lock().unwrap();
     let now = Instant::now();
-    let services = roots.iter().map(|(key, pid)| {
-        let pids = tree(*pid, &t);
+    let services = roots.iter().map(|(key, rs)| {
+        let mut pids: Vec<u32> = vec![];
+        for r in rs { for p in tree(*r, &t) { if !pids.contains(&p) { pids.push(p); } } }
         let (mut mem, mut cpu, mut n) = (0u64, 0u64, 0u32);
         for p in pids { if let Some((a, b)) = usage(p) { mem += a; cpu += b; n += 1; } }
         let pct = match prev.get(key) {
@@ -133,14 +134,14 @@ pub fn sample(roots: &[(String, u32)]) -> Metrics {
 }
 
 #[cfg(not(windows))]
-pub fn sample(_roots: &[(String, u32)]) -> Metrics { Metrics::default() }
+pub fn sample(_roots: &[(String, Vec<u32>)]) -> Metrics { Metrics::default() }
 
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
     #[test]
     fn samples_self() {
-        let m = sample(&[("me".into(), std::process::id())]);
+        let m = sample(&[("me".into(), vec![std::process::id()])]);
         assert!(m.total > 0 && m.avail > 0 && m.avail <= m.total);
         assert!(m.services[0].procs >= 1); // other tests may have children running
         assert!(m.services[0].mem > 1_000_000, "{:?}", m.services[0]);

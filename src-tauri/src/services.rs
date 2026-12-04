@@ -61,9 +61,22 @@ pub fn mysql_datadir(s: &Settings, i: &Install) -> PathBuf {
     s.data().join(format!("mysql-{mm}"))
 }
 
+/// php-cgi on Windows serves ONE request at a time (PHP_FCGI_CHILDREN does not
+/// work there), so Wagon R runs a pool of php-cgi workers on consecutive ports
+/// (php_fcgi, php_fcgi+1, ...) and Apache/Nginx balance over them.
+pub fn php_workers() -> u16 {
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) as u16;
+    cores.clamp(4, 8)
+}
+
+pub fn php_ports(s: &Settings) -> Vec<u16> {
+    (0..php_workers()).map(|n| s.ports.php_fcgi + n).collect()
+}
+
 const APACHE_MODULES: &[&str] = &[
     "access_compat", "actions", "alias", "authz_core", "authz_host", "dir", "env", "headers",
-    "log_config", "mime", "proxy", "proxy_fcgi", "rewrite", "setenvif", "socache_shmcb", "ssl",
+    "log_config", "mime", "proxy", "proxy_fcgi", "proxy_balancer", "slotmem_shm", "lbmethod_bybusyness",
+    "rewrite", "setenvif", "socache_shmcb", "ssl",
 ];
 
 pub fn render_apache(s: &Settings, i: &Install) -> anyhow::Result<PathBuf> {
@@ -101,11 +114,15 @@ DocumentRoot "{www}"
     AllowOverride All
     Require all granted
 </Directory>
+# PHP: a pool of php-cgi workers, each request goes to the least busy one.
+<Proxy "balancer://wagonr-php">
+{members}    ProxySet lbmethod=bybusyness
+</Proxy>
 <FilesMatch "\.php$">
-    SetHandler "proxy:fcgi://127.0.0.1:{php}/"
+    SetHandler "proxy:balancer://wagonr-php/"
 </FilesMatch>
 # php-cgi on Windows needs a plain C:/... path, not the proxy: URL.
-ProxyFCGISetEnvIf "reqenv('SCRIPT_FILENAME') =~ m#^proxy:fcgi://[^/]+/(.*)$#" SCRIPT_FILENAME "$1"
+ProxyFCGISetEnvIf "reqenv('SCRIPT_FILENAME') =~ m#^proxy:[a-z]+://[^/]+/(.*)$#" SCRIPT_FILENAME "$1"
 <VirtualHost *:{port}>
     ServerName localhost
     DocumentRoot "{www}"
@@ -117,7 +134,7 @@ Include "{user}"
         user = fwd(&user_file(s, Kind::Apache)?),
         tmp = fwd(&s.tmp()),
         logs = fwd(&s.logs()),
-        php = s.ports.php_fcgi,
+        members = php_ports(s).iter().map(|p| format!("    BalancerMember \"fcgi://127.0.0.1:{p}\" retry=1\n")).collect::<String>(),
         port = s.ports.http,
         etc = fwd(&dir),
     );
@@ -154,6 +171,8 @@ http {{
     default_type application/octet-stream;
     access_log "{logs}/nginx_access.log";
     sendfile off;
+    upstream wagonr_php {{
+{members}    }}
     server {{
         listen {port} default_server;
         server_name localhost;
@@ -162,7 +181,7 @@ http {{
         location ~ \.php$ {{
             include fastcgi_params;
             fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
-            fastcgi_pass 127.0.0.1:{php};
+            fastcgi_pass wagonr_php;
         }}
     }}
     include "{sites}/*.conf";
@@ -174,7 +193,7 @@ http {{
         logs = fwd(&s.logs()),
         tmp = fwd(&s.tmp()),
         port = s.ports.nginx,
-        php = s.ports.php_fcgi,
+        members = php_ports(s).iter().map(|p| format!("        server 127.0.0.1:{p};\n")).collect::<String>(),
         sites = fwd(&dir.join("sites")),
     );
     let f = dir.join("conf/nginx.conf");
@@ -200,7 +219,7 @@ pub fn render_php(s: &Settings, i: &Install) -> anyhow::Result<PathBuf> {
         .unwrap_or_default();
     let mut c = base;
     c += &format!(
-        "\n\n; ---- Wagon R overrides ----\n[PHP]\nextension_dir = \"{}\"\nerror_log = \"{}/php_error.log\"\nlog_errors = On\ncgi.fix_pathinfo = 1\n; mail() goes to Mailpit\nSMTP = 127.0.0.1\nsmtp_port = {}\nsendmail_from = wagon-r@localhost\n",
+        "\n\n; ---- Wagon R overrides ----\n[PHP]\nextension_dir = \"{}\"\nerror_log = \"{}/php_error.log\"\nlog_errors = On\ncgi.fix_pathinfo = 1\n; mail() goes to Mailpit\nSMTP = 127.0.0.1\nsmtp_port = {}\nsendmail_from = wagon-r@localhost\n; speed (files are still re-checked on every request, so edits show at once)\nrealpath_cache_size = 4096K\nrealpath_cache_ttl = 600\n[opcache]\nopcache.enable = 1\nopcache.memory_consumption = 256\nopcache.interned_strings_buffer = 32\nopcache.max_accelerated_files = 30000\nopcache.validate_timestamps = 1\nopcache.revalidate_freq = 0\n[PHP]\n",
         fwd(&i.path.join("ext")),
         fwd(&s.logs()),
         s.ports.mailpit_smtp
@@ -272,6 +291,8 @@ struct Running {
 #[derive(Default)]
 pub struct Manager {
     procs: HashMap<Kind, Running>,
+    /// php-cgi workers 2..N (worker 1 is procs[Php]).
+    php_extra: Vec<Child>,
     errors: HashMap<Kind, String>,
 }
 
@@ -356,8 +377,9 @@ impl Manager {
             }
             Kind::Php => {
                 let f = render_php(s, &i)?;
-                cmd.arg("-b").arg(format!("127.0.0.1:{port}")).arg("-c").arg(f).current_dir(&i.path);
+                cmd.arg("-b").arg(format!("127.0.0.1:{port}")).arg("-c").arg(&f).current_dir(&i.path);
                 cmd.env("PHP_FCGI_MAX_REQUESTS", "0");
+                self.spawn_php_extra(s, &exe, &f, &i.path)?;
             }
             Kind::Redis => {
                 let data = s.data().join("redis");
@@ -407,8 +429,39 @@ impl Manager {
         bail!("{} did not open port {port} in time", k.id())
     }
 
+    fn spawn_php_extra(&mut self, s: &Settings, exe: &std::path::Path, ini: &std::path::Path, cwd: &std::path::Path) -> anyhow::Result<()> {
+        self.kill_php_extra();
+        for p in php_ports(s).into_iter().skip(1) {
+            let info = ports::inspect(p);
+            if !info.free {
+                self.kill_php_extra();
+                bail!("PHP worker port {p} is in use by {} (Wagon R uses {} ports from {} for PHP workers)", info.process.as_deref().unwrap_or("?"), php_workers(), s.ports.php_fcgi);
+            }
+            let log = log_file(s, Kind::Php)?;
+            let child = quiet(Command::new(exe).arg("-b").arg(format!("127.0.0.1:{p}")).arg("-c").arg(ini).current_dir(cwd)
+                .env("PHP_FCGI_MAX_REQUESTS", "0").stdout(Stdio::from(log.try_clone()?)).stderr(Stdio::from(log)).stdin(Stdio::null()))
+                .spawn().with_context(|| format!("spawn php worker on {p}"))?;
+            self.php_extra.push(child);
+        }
+        Ok(())
+    }
+
+    fn kill_php_extra(&mut self) {
+        for mut c in self.php_extra.drain(..) { kill_tree(c.id()); let _ = c.wait(); }
+    }
+
+    /// Every root pid of a service (PHP: all workers).
+    pub fn pids(&mut self, k: Kind) -> Vec<u32> {
+        let mut v: Vec<u32> = self.pid(k).into_iter().collect();
+        if k == Kind::Php && !v.is_empty() {
+            for c in self.php_extra.iter_mut() { if matches!(c.try_wait(), Ok(None)) { v.push(c.id()); } }
+        }
+        v
+    }
+
     pub fn stop(&mut self, s: &Settings, k: Kind) -> anyhow::Result<()> {
         self.errors.remove(&k);
+        if k == Kind::Php { self.kill_php_extra(); }
         let Some(mut r) = self.procs.remove(&k) else { return Ok(()) };
         if k == Kind::Mysql {
             if let Some(i) = discovery::selected(s, k) {
@@ -446,6 +499,7 @@ impl Drop for Manager {
         for (_, r) in self.procs.iter_mut() {
             kill_tree(r.child.id());
         }
+        self.kill_php_extra();
     }
 }
 
