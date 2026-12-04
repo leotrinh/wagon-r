@@ -1,6 +1,9 @@
 import React from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { getVersion } from "@tauri-apps/api/app";
+let APP_VERSION = "";
+getVersion().then((v) => { APP_VERSION = v; document.querySelectorAll("[data-app-version]").forEach((e) => { e.textContent = v; }); }).catch(() => {});
 import { listen } from "@tauri-apps/api/event";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
@@ -125,7 +128,7 @@ export default function App() {
           <button className="nav" style={{ width: "100%", padding: "6px 8px" }} onClick={() => setAbout(true)}>
             <Icon d="M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 11v6M12 7.5v0" /><span className="label">{t("About")}</span>
           </button>
-          <div className="mono" style={{ paddingLeft: 8 }}>v0.4.0 · MIT</div>
+          <div className="mono" style={{ paddingLeft: 8 }}>v<span data-app-version>{APP_VERSION}</span> · MIT</div>
         </div>
       </aside>
       <main className="main">
@@ -735,7 +738,7 @@ function About({ onClose }: { onClose: () => void }) {
         <div className="modal-body">
           <img src="/logo.png" alt="" style={{ width: 64, height: 64, borderRadius: 14 }} />
           <div style={{ fontSize: 20, fontWeight: 700 }}>Wagon R</div>
-          <div className="muted" style={{ fontSize: 13 }}>{t("Version")} 0.4.0</div>
+          <div className="muted" style={{ fontSize: 13 }}>{t("Version")} <span data-app-version>{APP_VERSION}</span></div>
           <div>{t("A fast, self-contained local web stack for Windows.")}</div>
           <div className="muted" style={{ fontSize: 13 }}>Made with <span style={{ color: "var(--err)" }}>❤️</span> by Leo</div>
           <div className="row" style={{ justifyContent: "center", marginTop: 6 }}>
@@ -1173,7 +1176,7 @@ function SettingsPage({ snap, run, busy, onBack, onAbout }: { snap: Snapshot; ru
           <button className="nav" style={{ width: "100%", padding: "6px 8px" }} onClick={onAbout}>
             <Icon d="M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 11v6M12 7.5v0" /><span className="label">{t("About")}</span>
           </button>
-          <div className="mono" style={{ paddingLeft: 8 }}>v0.4.0 · MIT</div>
+          <div className="mono" style={{ paddingLeft: 8 }}>v<span data-app-version>{APP_VERSION}</span> · MIT</div>
         </div>
       </aside>
       <main className="main">

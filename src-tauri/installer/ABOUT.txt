@@ -1,11 +1,12 @@
 WAGON R - Local stack, zero drag
-Version 0.1.0
+Version 0.4.0
 
 ABOUT
 Wagon R is a free, open-source local web development stack for Windows.
-It manages Apache, Nginx, PHP, MySQL, Redis and Mailpit, creates
-automatic <folder>.test virtual hosts, local HTTPS (mkcert), and
-detects port conflicts. Built with Rust, Tauri and React.
+It manages Apache, Nginx, PHP, MySQL, PostgreSQL, MongoDB, Redis and
+Mailpit, Node.js and Python versions, creates automatic <folder>.wgt
+virtual hosts (domain configurable), local HTTPS (mkcert), and detects
+port conflicts. Built with Rust, Tauri and React.
 
 AUTHOR
 Leo (Trinh) - https://github.com/leotrinh - http://store.tinhtd.info
@@ -26,15 +27,18 @@ Momo: https://me.momo.vn/2pIou1iyFkuKtGT9TbIy
 PRIVACY
 Wagon R has no telemetry, no account and no ads. It only connects to the
 internet when you ask it to download a server build (apachelounge.com,
-windows.php.net, cdn.mysql.com, nginx.org, github.com). Your sites,
-databases and logs stay on your computer in %USERPROFILE%\WagonR.
+windows.php.net, cdn.mysql.com, nginx.org, get.enterprisedb.com,
+fastdl.mongodb.org, nodejs.org, nuget.org, github.com) and, on launch,
+to check GitHub for a newer Wagon R release. Your sites, databases and
+logs stay on your computer in the Home folder you chose.
 Changes to the Windows hosts file or certificate store happen only when
 you click the matching button, and Windows asks you to confirm.
 
 THIRD-PARTY SOFTWARE
 Server binaries are downloaded from their official sources and remain
 under their own licenses (Apache License 2.0, PHP License, GPLv2 for
-MySQL Community Server, BSD-2-Clause for nginx, RSALv2/SSPLv1/AGPLv3 for
+MySQL Community Server, PostgreSQL License, SSPL for MongoDB, MIT for
+Node.js, PSF License for Python, BSD-2-Clause for nginx, RSALv2/SSPLv1/AGPLv3 for
 Redis, MIT for Mailpit, BSD-3-Clause for mkcert). Wagon R does not bundle
 them in this installer.
 
