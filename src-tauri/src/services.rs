@@ -266,6 +266,7 @@ pub fn config_test(s: &Settings, k: Kind) -> anyhow::Result<String> {
 struct Running {
     child: Child,
     version: String,
+    started: std::time::Instant,
 }
 
 #[derive(Default)]
@@ -292,7 +293,8 @@ impl Manager {
                     return Status { kind: k, state: State::Running, version: Some(r.version.clone()), port, pid: Some(r.child.id()), message: None, conflict: None }
                 }
                 Ok(Some(code)) => {
-                    self.errors.insert(k, format!("exited unexpectedly ({code}); see logs"));
+                    let msg = exit_message(r.started.elapsed().as_secs(), code.code());
+                    self.errors.insert(k, msg);
                     self.procs.remove(&k);
                 }
                 Err(e) => {
@@ -308,6 +310,11 @@ impl Manager {
         let conflict = if info.free { None } else { Some(info) };
         let err = self.errors.get(&k).cloned();
         Status { kind: k, state: if err.is_some() { State::Error } else { State::Stopped }, version: Some(i.version), port, pid: None, message: err, conflict }
+    }
+
+    /// Root pid of a service this app runs (None when stopped).
+    pub fn pid(&mut self, k: Kind) -> Option<u32> {
+        if self.is_running(k) { self.procs.get(&k).map(|r| r.child.id()) } else { None }
     }
 
     pub fn is_running(&mut self, k: Kind) -> bool {
@@ -383,7 +390,7 @@ impl Manager {
         let log = log_file(s, k)?;
         cmd.stdout(Stdio::from(log.try_clone()?)).stderr(Stdio::from(log)).stdin(Stdio::null());
         let child = quiet(&mut cmd).spawn().with_context(|| format!("spawn {}", exe.display()))?;
-        self.procs.insert(k, Running { child, version: i.version.clone() });
+        self.procs.insert(k, Running { child, version: i.version.clone(), started: std::time::Instant::now() });
         // Wait until it listens (or dies).
         let deadline = Instant::now() + Duration::from_secs(if k == Kind::Mysql { 40 } else { 10 });
         while Instant::now() < deadline {
@@ -467,5 +474,15 @@ pub fn generated_file(s: &Settings, k: Kind) -> anyhow::Result<PathBuf> {
         Kind::Nginx => render_nginx(s, &i),
         Kind::Mysql => render_mysql(s, &i),
         _ => anyhow::bail!("{} has no config file", k.id()),
+    }
+}
+/// Why a service we started is gone. Exit code 1 after it ran a while is almost
+/// always TerminateProcess from outside (another stack such as Laragon/XAMPP
+/// stopping all, Task Manager, a Windows shutdown).
+pub fn exit_message(ran_secs: u64, code: Option<i32>) -> String {
+    match code {
+        Some(1) if ran_secs >= 5 => "was stopped from outside Wagon R (another app such as Laragon or XAMPP, Task Manager or a shutdown ended it). Press Restart.".into(),
+        Some(c) => format!("exited right after start (exit code {c}); open the log to see why"),
+        None => "exited; open the log to see why".into(),
     }
 }

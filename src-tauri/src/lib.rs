@@ -6,6 +6,7 @@ pub mod dbimport;
 pub mod discovery;
 pub mod downloader;
 pub mod logs;
+pub mod metrics;
 pub mod mysqlimport;
 pub mod phpext;
 pub mod ports;
@@ -434,6 +435,21 @@ async fn set_tld(app: tauri::AppHandle, tld: String) -> R<TldResult> {
     .map_err(e)?
 }
 
+/// RAM/CPU of each running service and of the machine (polled by the dashboard).
+#[tauri::command]
+async fn metrics(app: tauri::AppHandle) -> metrics::Metrics {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<App>();
+        let roots: Vec<(String, u32)> = {
+            let mut m = st.manager.lock().unwrap();
+            Kind::ALL.iter().filter_map(|k| { let p = m.pid(*k)?; Some((serde_json::to_value(k).ok()?.as_str()?.to_string(), p)) }).collect()
+        };
+        metrics::sample(&roots)
+    })
+    .await
+    .unwrap_or_default()
+}
+
 #[tauri::command]
 async fn list_dbs(app: tauri::AppHandle) -> R<Vec<String>> {
     let s = app.state::<App>().settings.lock().unwrap().clone();
@@ -706,7 +722,7 @@ pub fn run() {
             snapshot, service, start_all, stop_all, set_version, save_settings, port_check, reload_sites,
             sync_hosts, log_list, log_tail, log_clear, catalog, download, open_path, config_test,
             install_missing, missing, ssl_status, ssl_enable, ssl_disable, autostart_get, autostart_set,
-            import_inspect, import_run, create_site, list_dbs, open_db, move_legacy, set_home, open_url, set_tld, mysql_sources, mysql_source_dbs, mysql_import, kill_pid, reset_reserved_ports, reveal_path, list_listeners, tunnel_status, tunnel_verify, site_share, site_unshare, php_exts, php_ext_set, php_ext_install, conf_get, conf_save
+            import_inspect, import_run, create_site, list_dbs, open_db, move_legacy, set_home, open_url, set_tld, metrics, mysql_sources, mysql_source_dbs, mysql_import, kill_pid, reset_reserved_ports, reveal_path, list_listeners, tunnel_status, tunnel_verify, site_share, site_unshare, php_exts, php_ext_set, php_ext_install, conf_get, conf_save
         ])
         .setup(move |app| {
             build_tray(app)?;

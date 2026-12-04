@@ -39,6 +39,11 @@ const ICONS: Record<Tab, string> = {
 
 export default function App() {
   const [tab, setTab] = useState<Tab>("services");
+  useEffect(() => {
+    const go = (e: Event) => setTab((e as CustomEvent<Tab>).detail);
+    window.addEventListener("wagonr-nav", go);
+    return () => window.removeEventListener("wagonr-nav", go);
+  }, []);
   const [about, setAbout] = useState(false);
   useEffect(() => {
     const h = (e: MouseEvent) => {
@@ -140,11 +145,83 @@ export default function App() {
 
 type Run = (key: string, fn: () => Promise<unknown>, okText?: string) => Promise<unknown>;
 
+type ProcUse = { key: Kind; mem: number; cpu: number; procs: number };
+type Metrics = { total: number; avail: number; load: number; services: ProcUse[] };
+const COLORS: Record<Kind, string> = { apache: "#f97316", nginx: "#22c55e", php: "#818cf8", mysql: "#38bdf8", redis: "#f43f5e", mailpit: "#eab308" };
+const HIST = 60;
+function fmtMem(b: number) { return b >= 1 << 30 ? `${(b / 2 ** 30).toFixed(1)} GB` : `${Math.round(b / 2 ** 20)} MB`; }
+
+function useMetrics(active: boolean) {
+  const [m, setM] = useState<Metrics | null>(null);
+  const [hist, setHist] = useState<Record<string, number[]>>({});
+  useEffect(() => {
+    let alive = true;
+    const tick = async () => {
+      try {
+        const x = await invoke<Metrics>("metrics");
+        if (!alive) return;
+        setM(x);
+        setHist((h) => {
+          const n: Record<string, number[]> = {};
+          const total = x.services.reduce((a, s) => a + s.mem, 0);
+          n.__stack = [...(h.__stack ?? []), total].slice(-HIST);
+          for (const s of x.services) n[s.key] = [...(h[s.key] ?? []), s.mem].slice(-HIST);
+          return n;
+        });
+      } catch { /* app closing */ }
+    };
+    tick();
+    const id = setInterval(tick, active ? 2000 : 6000);
+    return () => { alive = false; clearInterval(id); };
+  }, [active]);
+  return { m, hist };
+}
+
+function Spark({ data, color, h = 36 }: { data: number[]; color: string; h?: number }) {
+  if (data.length < 2) return <svg className="spark" viewBox={`0 0 100 ${h}`} preserveAspectRatio="none" style={{ height: h }} aria-hidden />;
+  const max = Math.max(...data) * 1.15 || 1;
+  const pts = data.map((v, i) => [(i / (HIST - 1)) * 100 + (HIST - data.length) * (100 / (HIST - 1)), h - (v / max) * (h - 2) - 1]);
+  const line = pts.map((p, i) => `${i ? "L" : "M"}${p[0].toFixed(2)},${p[1].toFixed(2)}`).join(" ");
+  const area = `${line} L${pts[pts.length - 1][0].toFixed(2)},${h} L${pts[0][0].toFixed(2)},${h} Z`;
+  const gid = `g${color.slice(1)}`;
+  return (
+    <svg className="spark" viewBox={`0 0 100 ${h}`} preserveAspectRatio="none" style={{ height: h }} aria-hidden>
+      <defs><linearGradient id={gid} x1="0" x2="0" y1="0" y2="1"><stop offset="0" stopColor={color} stopOpacity=".35" /><stop offset="1" stopColor={color} stopOpacity="0" /></linearGradient></defs>
+      <path d={area} fill={`url(#${gid})`} />
+      <path d={line} fill="none" stroke={color} strokeWidth="1.6" vectorEffect="non-scaling-stroke" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+function Donut({ parts, size = 132, label, sub }: { parts: { v: number; c: string }[]; size?: number; label: string; sub: string }) {
+  const r = 52, C = 2 * Math.PI * r, total = parts.reduce((a, p) => a + p.v, 0);
+  let off = 0;
+  return (
+    <svg width={size} height={size} viewBox="0 0 132 132" role="img" aria-label={`${label} ${sub}`}>
+      <circle cx="66" cy="66" r={r} fill="none" stroke="var(--off)" strokeWidth="14" />
+      {total > 0 && parts.filter((p) => p.v > 0).map((p, i) => {
+        const len = (p.v / total) * C;
+        const el = <circle key={i} cx="66" cy="66" r={r} fill="none" stroke={p.c} strokeWidth="14" strokeDasharray={`${Math.max(len - 2, 0.5)} ${C}`} strokeDashoffset={-off} transform="rotate(-90 66 66)" />;
+        off += len; return el;
+      })}
+      <text x="66" y="64" textAnchor="middle" className="donut-v">{label}</text>
+      <text x="66" y="82" textAnchor="middle" className="donut-l">{sub}</text>
+    </svg>
+  );
+}
+
 function Services({ snap, busy, anyBusy, run }: { snap: Snapshot; busy: Record<string, boolean>; anyBusy: boolean; run: Run }) {
+  const installed = snap.services.filter((s) => s.state !== "missing");
   const running = snap.services.filter((s) => s.state === "running").length;
+  const errors = snap.services.filter((s) => s.state === "error").length;
   const conflicts = snap.services.filter((s) => s.state !== "running" && s.conflict).length;
   const wanted = snap.services.filter((s) => snap.settings.start_all.includes(s.kind));
   const allUp = wanted.length > 0 && wanted.every((s) => s.state === "running");
+  const { m, hist } = useMetrics(running > 0);
+  const use = (k: Kind) => m?.services.find((x) => x.key === k);
+  const stackMem = m?.services.reduce((a, s) => a + s.mem, 0) ?? 0;
+  const stackCpu = m?.services.reduce((a, s) => a + s.cpu, 0) ?? 0;
+  const used = m ? m.total - m.avail : 0;
   const startAll = () => run("all", async () => {
     const errs = await invoke<string[]>("start_all");
     if (errs.length) throw errs.join("\n");
@@ -166,49 +243,122 @@ function Services({ snap, busy, anyBusy, run }: { snap: Snapshot; busy: Record<s
         </div>
       )}
       <InstallBanner busy={busy} run={run} snap={snap} />
-      <div className="kpis">
-        <div className="card kpi"><div className="v">{running}/{snap.services.filter((s) => s.state !== "missing").length}</div><div className="l">running</div></div>
-        <div className="card kpi"><div className="v">{snap.sites.length}</div><div className="l">sites in www</div></div>
-        <div className="card kpi"><div className="v" style={{ color: conflicts ? "var(--warn)" : undefined }}>{conflicts}</div><div className="l">port conflicts</div></div>
+      <div className="dash">
+        <div className="card tile">
+          <div className="tile-l">{t("Services running")}</div>
+          <div className="tile-v">{running}<span className="tile-of">/{installed.length}</span></div>
+          <div className="pips">{installed.map((s) => <span key={s.kind} title={LABEL[s.kind]} className={`pip ${s.state}`} style={s.state === "running" ? { background: COLORS[s.kind] } : undefined} />)}</div>
+          <div className="tile-s">{errors ? <span style={{ color: "var(--err)" }}>{errors} {t("need attention")}</span> : conflicts ? <span style={{ color: "var(--warn)" }}>{conflicts} {t("port conflicts")}</span> : t("All good")}</div>
+        </div>
+        <div className="card tile">
+          <div className="tile-l">{t("Stack memory")}</div>
+          <div className="tile-v">{running ? fmtMem(stackMem) : "—"}</div>
+          <Spark data={hist.__stack ?? []} color="#10b981" h={34} />
+          <div className="tile-s">CPU {stackCpu.toFixed(1)}%</div>
+        </div>
+        <div className="card tile">
+          <div className="tile-l">{t("Machine memory")}</div>
+          <div className="tile-v">{m ? `${m.load}%` : "—"}</div>
+          <div className="bar"><span style={{ width: `${m?.load ?? 0}%`, background: (m?.load ?? 0) > 85 ? "var(--err)" : (m?.load ?? 0) > 70 ? "var(--warn)" : "var(--accent)" }} /></div>
+          <div className="tile-s">{m ? `${fmtMem(used)} / ${fmtMem(m.total)}` : ""}</div>
+        </div>
+        <div className="card tile">
+          <div className="tile-l">{t("Sites")}</div>
+          <div className="tile-v">{snap.sites.length}</div>
+          <div className="tile-s mono">*.{snap.settings.tld}</div>
+          <div className="tile-s">{t("in")} <span className="mono">www</span></div>
+        </div>
       </div>
-      <div className="card">
-        {snap.services.map((s) => <ServiceRow key={s.kind} s={s} snap={snap} busy={!!busy[s.kind] || !!busy.all} run={run} />)}
+      <div className="dash2">
+        <div className="card">
+          <div className="title">{t("Memory by service")}</div>
+          <div className="donut-wrap">
+            <Donut parts={snap.services.map((s) => ({ v: use(s.kind)?.mem ?? 0, c: COLORS[s.kind] }))} label={running ? fmtMem(stackMem) : "0 MB"} sub={m ? `${((stackMem / m.total) * 100).toFixed(1)}% ${t("of RAM")}` : ""} />
+            <div className="legend">
+              {snap.services.filter((s) => s.state !== "missing").map((s) => {
+                const u = use(s.kind);
+                return (
+                  <div key={s.kind} className={`lg ${u ? "" : "off"}`}>
+                    <span className="sw" style={{ background: u ? COLORS[s.kind] : "var(--off)" }} />
+                    <span>{LABEL[s.kind]}</span>
+                    <span className="muted num">{u ? fmtMem(u.mem) : t(s.state)}</span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+        <div className="card">
+          <div className="title">{t("Memory over time")} <span className="muted" style={{ fontWeight: 400, fontSize: 12 }}>· {t("last 2 minutes")}</span></div>
+          <div className="overtime">
+            {running === 0 ? <div className="muted" style={{ padding: 24, textAlign: "center" }}>{t("Start a service to see live usage.")}</div>
+              : snap.services.filter((s) => use(s.kind)).map((s) => (
+                <div key={s.kind} className="ot-row">
+                  <span className="ot-n"><span className="sw" style={{ background: COLORS[s.kind] }} />{LABEL[s.kind]}</span>
+                  <Spark data={hist[s.kind] ?? []} color={COLORS[s.kind]} h={28} />
+                  <span className="num ot-v">{fmtMem(use(s.kind)!.mem)}</span>
+                </div>
+              ))}
+          </div>
+        </div>
+      </div>
+      <div className="svc-grid">
+        {snap.services.map((s) => <ServiceCard key={s.kind} s={s} snap={snap} use={use(s.kind)} hist={hist[s.kind] ?? []} busy={!!busy[s.kind] || !!busy.all} run={run} />)}
       </div>
     </>
   );
 }
 
-function ServiceRow({ s, snap, busy, run }: { s: Status; snap: Snapshot; busy: boolean; run: Run }) {
+function ServiceCard({ s, snap, use, hist, busy, run }: { s: Status; snap: Snapshot; use?: ProcUse; hist: number[]; busy: boolean; run: Run }) {
   const versions = snap.installs.filter((i) => i.kind === s.kind);
   const act = (action: string) => run(s.kind, () => invoke("service", { name: s.kind, action }));
-  const dot = busy ? "busy" : s.state;
-  const stateText = busy ? t("working…") : s.state === "running" ? `${t("running")} · pid ${s.pid}` : t(s.state);
+  const state = busy ? "busy" : s.state;
+  const badge = busy ? t("working…") : t(s.state);
+  const openLog = () => window.dispatchEvent(new CustomEvent("wagonr-nav", { detail: "logs" }));
   return (
-    <div className="svc">
-      <span className={`dot ${dot}`} aria-hidden />
-      <div><div className="name">{LABEL[s.kind]}</div><div className="state">{stateText}</div></div>
-      <div className="ver">
+    <div className={`card svc-card ${state}`} style={{ ["--c" as string]: COLORS[s.kind] }}>
+      <div className="svc-top">
+        <span className="svc-ico">{LABEL[s.kind].slice(0, 1)}</span>
+        <div style={{ minWidth: 0 }}>
+          <div className="name">{LABEL[s.kind]}</div>
+          <div className="muted mono" style={{ fontSize: 12 }}>{s.kind === "mailpit" && s.state === "running"
+            ? <a className="domain" href={`http://127.0.0.1:${s.port}/`}>127.0.0.1:{s.port}</a> : `:${s.port}`}{s.pid && s.state === "running" ? ` · pid ${s.pid}` : ""}</div>
+        </div>
+        <span className={`badge ${state}`}><span className={`dot ${state}`} />{badge}</span>
+      </div>
+      {s.state === "running" && use ? (
+        <div className="svc-use">
+          <div><div className="u-v">{fmtMem(use.mem)}</div><div className="u-l">RAM{use.procs > 1 ? ` · ${use.procs} ${t("processes")}` : ""}</div></div>
+          <div><div className="u-v">{use.cpu.toFixed(1)}%</div><div className="u-l">CPU</div></div>
+          <Spark data={hist} color={COLORS[s.kind]} h={30} />
+        </div>
+      ) : s.state === "error" && s.message ? (
+        <div className="svc-err" role="alert">{s.message}</div>
+      ) : (
+        <div className="svc-idle muted">{s.state === "missing" ? t("Not installed — see Downloads") : t("Stopped")}</div>
+      )}
+      {s.conflict && s.state !== "running" && <PortOwner info={s.conflict} run={run} />}
+      <div className="svc-foot">
         {versions.length ? (
           <select aria-label={`${LABEL[s.kind]} version`} value={s.version ?? ""} disabled={busy}
             onChange={(e) => run(s.kind, () => invoke("set_version", { name: s.kind, version: e.target.value }), `${LABEL[s.kind]} → ${e.target.value}`)}>
             {versions.map((v) => <option key={v.path} value={v.version}>{v.version}{v.source !== "wagon-r" ? " (external)" : ""}</option>)}
           </select>
-        ) : <span className="muted">{t("Not installed — see Downloads")}</span>}
+        ) : <span />}
+        <div className="row" style={{ gap: 6 }}>
+          {s.state === "error" && <button className="btn sm ghost" onClick={openLog}>{t("Logs")}</button>}
+          {s.state === "running" ? (
+            <>
+              <button className="btn sm" disabled={busy} onClick={() => act("restart")}>{t("Restart")}</button>
+              <button className="btn sm danger" disabled={busy} onClick={() => act("stop")}>{t("Stop")}</button>
+            </>
+          ) : s.state === "error" ? (
+            <button className="btn sm primary" disabled={busy} onClick={() => act("start")}>{t("Restart")}</button>
+          ) : (
+            <button className="btn sm primary" disabled={busy || s.state === "missing"} onClick={() => act("start")}>{t("Start")}</button>
+          )}
+        </div>
       </div>
-      <div className="port mono muted">{s.kind === "mailpit" && s.state === "running"
-        ? <a className="domain" href={`http://127.0.0.1:${s.port}/`} target="_blank" rel="noreferrer">:{s.port}</a> : `:${s.port}`}</div>
-      <div className="row">
-        {s.state === "running" ? (
-          <>
-            <button className="btn sm" disabled={busy} onClick={() => act("restart")}>{t("Restart")}</button>
-            <button className="btn sm danger" disabled={busy} onClick={() => act("stop")}>{t("Stop")}</button>
-          </>
-        ) : (
-          <button className="btn sm" disabled={busy || s.state === "missing"} onClick={() => act("start")}>{t("Start")}</button>
-        )}
-      </div>
-      {s.conflict && s.state !== "running" && <PortOwner info={s.conflict} run={run} />}
-      {s.state === "error" && s.message && <div className="msg err">{s.message}</div>}
     </div>
   );
 }
