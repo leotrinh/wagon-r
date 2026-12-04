@@ -775,6 +775,8 @@ pub fn run() {
     tauri::Builder::default()
         // one Wagon R at a time: a second launch just brings the running one to front
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .manage(App { settings: Mutex::new(settings), manager: Mutex::new(services::Manager::default()), home_source: Mutex::new(source) })
         .invoke_handler(tauri::generate_handler![
             snapshot, service, start_all, stop_all, set_version, save_settings, port_check, reload_sites,

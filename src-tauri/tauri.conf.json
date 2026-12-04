@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Wagon R",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "identifier": "dev.leotrinh.wagonr",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -20,15 +20,19 @@
         "backgroundColor": "#0B0D10"
       }
     ],
-    "security": { "csp": null }
+    "security": {
+      "csp": null
+    }
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis"],
+    "targets": [
+      "nsis"
+    ],
     "publisher": "Leo",
     "copyright": "MIT © Leo",
     "shortDescription": "Local stack, zero drag",
-    "longDescription": "Wagon R - open-source local web stack for Windows (Apache, Nginx, PHP, MySQL, Redis, Mailpit). MIT, by Leo. https://github.com/leotrinh/wagon-r",
+    "longDescription": "Wagon R - open-source local web stack for Windows (Apache, Nginx, PHP, MySQL, PostgreSQL, MongoDB, Redis, Mailpit, Node.js, Python). MIT, by Leo. https://github.com/leotrinh/wagon-r",
     "homepage": "https://github.com/leotrinh/wagon-r",
     "licenseFile": "installer/ABOUT.txt",
     "windows": {
@@ -39,6 +43,24 @@
         "installMode": "currentUser"
       }
     },
-    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"]
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "createUpdaterArtifacts": true
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDRGMEE0MzIxRUQ0NEU3NTUKUldSVjUwVHRJVU1LVDBqdWRzRmtPU0ZRWDFxYWR1ZG84eEsvYWorOFlCNmVKbzFyaDFEdktnTjEK",
+      "endpoints": [
+        "https://github.com/leotrinh/wagon-r/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
   }
 }

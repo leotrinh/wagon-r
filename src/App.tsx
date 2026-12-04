@@ -2,6 +2,8 @@ import React from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { check, type Update } from "@tauri-apps/plugin-updater";
+import { relaunch } from "@tauri-apps/plugin-process";
 import { t, setLang, type Lang } from "./i18n";
 
 type Kind = "apache" | "nginx" | "php" | "mysql" | "postgres" | "mongodb" | "redis" | "mailpit";
@@ -123,12 +125,13 @@ export default function App() {
           <button className="nav" style={{ width: "100%", padding: "6px 8px" }} onClick={() => setAbout(true)}>
             <Icon d="M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 11v6M12 7.5v0" /><span className="label">{t("About")}</span>
           </button>
-          <div className="mono" style={{ paddingLeft: 8 }}>v0.3.1 · MIT</div>
+          <div className="mono" style={{ paddingLeft: 8 }}>v0.4.0 · MIT</div>
         </div>
       </aside>
       <main className="main">
         {!snap ? <div className="empty">{t("Loading…")}</div> : (
           <>
+            <UpdatePrompt />
             {tab === "dashboard" && <Services view="dashboard" snap={snap} busy={busy} anyBusy={anyBusy} run={run} />}
             {tab === "services" && <Services view="services" snap={snap} busy={busy} anyBusy={anyBusy} run={run} />}
             {tab === "sites" && <Sites snap={snap} busy={busy} run={run} />}
@@ -732,7 +735,7 @@ function About({ onClose }: { onClose: () => void }) {
         <div className="modal-body">
           <img src="/logo.png" alt="" style={{ width: 64, height: 64, borderRadius: 14 }} />
           <div style={{ fontSize: 20, fontWeight: 700 }}>Wagon R</div>
-          <div className="muted" style={{ fontSize: 13 }}>{t("Version")} 0.3.1</div>
+          <div className="muted" style={{ fontSize: 13 }}>{t("Version")} 0.4.0</div>
           <div>{t("A fast, self-contained local web stack for Windows.")}</div>
           <div className="muted" style={{ fontSize: 13 }}>Made with <span style={{ color: "var(--err)" }}>❤️</span> by Leo</div>
           <div className="row" style={{ justifyContent: "center", marginTop: 6 }}>
@@ -1170,7 +1173,7 @@ function SettingsPage({ snap, run, busy, onBack, onAbout }: { snap: Snapshot; ru
           <button className="nav" style={{ width: "100%", padding: "6px 8px" }} onClick={onAbout}>
             <Icon d="M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 11v6M12 7.5v0" /><span className="label">{t("About")}</span>
           </button>
-          <div className="mono" style={{ paddingLeft: 8 }}>v0.3.1 · MIT</div>
+          <div className="mono" style={{ paddingLeft: 8 }}>v0.4.0 · MIT</div>
         </div>
       </aside>
       <main className="main">
@@ -1596,5 +1599,52 @@ function Runtimes({ run, busy }: { run: Run; busy: Record<string, boolean> }) {
         </div>
       )}
     </>
+  );
+}
+
+/** On launch: ask GitHub for a newer signed release; offer to download and install it. */
+function UpdatePrompt() {
+  const [u, setU] = useState<Update | null>(null);
+  const [pc, setPc] = useState<number | null>(null);
+  const [err, setErr] = useState("");
+  useEffect(() => {
+    const skip = localStorage.getItem("wagonr-skip-update");
+    const timer = setTimeout(() => {
+      check().then((x) => { if (x && x.version !== skip) setU(x); }).catch(() => { /* offline or no release feed */ });
+    }, 2500);
+    return () => clearTimeout(timer);
+  }, []);
+  if (!u) return null;
+  const install = async () => {
+    setErr(""); setPc(0);
+    try {
+      await invoke("stop_all").catch(() => {});
+      let total = 0, done = 0;
+      await u.downloadAndInstall((ev) => {
+        if (ev.event === "Started") total = ev.data.contentLength ?? 0;
+        else if (ev.event === "Progress") { done += ev.data.chunkLength; setPc(total ? Math.round((done / total) * 100) : 0); }
+        else if (ev.event === "Finished") setPc(100);
+      });
+      await relaunch();
+    } catch (e) { setErr(String(e)); setPc(null); }
+  };
+  return (
+    <div className="modal-bg">
+      <div className="modal" role="alertdialog" aria-modal="true" style={{ maxWidth: 520 }}>
+        <div className="modal-head"><span>{t("Update available")}: Wagon R {u.version}</span></div>
+        <div style={{ padding: "14px 18px", display: "grid", gap: 10, fontSize: 13 }}>
+          <span className="muted">{t("You have")} {u.currentVersion}. {t("The update is downloaded from GitHub and its signature is checked before it is installed. Running services are stopped first; your sites, databases and settings are kept.")}</span>
+          {u.body && <pre className="code" style={{ minHeight: 0, maxHeight: 220, overflow: "auto", whiteSpace: "pre-wrap", fontFamily: "var(--ui)" }}>{u.body}</pre>}
+          {pc !== null && <div className="bar"><span style={{ width: `${pc}%`, background: "var(--accent)" }} /></div>}
+          {pc !== null && <span className="muted">{pc < 100 ? `${t("Downloading…")} ${pc}%` : t("Installing, Wagon R will restart…")}</span>}
+          {err && <span className="msg err">{err}</span>}
+        </div>
+        <div className="row" style={{ justifyContent: "flex-end", gap: 8, padding: "0 18px 16px" }}>
+          <button className="btn ghost" disabled={pc !== null} onClick={() => { localStorage.setItem("wagonr-skip-update", u.version); setU(null); }}>{t("Skip this version")}</button>
+          <button className="btn" disabled={pc !== null} onClick={() => setU(null)}>{t("Later")}</button>
+          <button className="btn primary" disabled={pc !== null} autoFocus onClick={install}>{t("Update now")}</button>
+        </div>
+      </div>
+    </div>
   );
 }
