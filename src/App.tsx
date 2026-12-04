@@ -106,7 +106,7 @@ export default function App() {
         </div>
         {(Object.keys(ICONS) as Tab[]).filter((k) => k !== "settings").map((k) => (
           <button key={k} className={`nav ${tab === k ? "active" : ""}`} onClick={() => setTab(k)} aria-current={tab === k}>
-            <Icon d={ICONS[k]} /><span className="label">{t(k[0].toUpperCase() + k.slice(1))}</span>
+            <Icon d={ICONS[k]} /><span className="label">{t(k === "downloads" ? "Packages" : k[0].toUpperCase() + k.slice(1))}</span>
           </button>
         ))}
         <div className="foot">
@@ -341,7 +341,7 @@ function ServiceCard({ s, snap, use, hist, busy, run }: { s: Status; snap: Snaps
       ) : s.state === "error" && s.message ? (
         <div className="svc-err" role="alert">{s.message}</div>
       ) : (
-        <div className="svc-idle muted">{s.state === "missing" ? t("Not installed — see Downloads") : t("Stopped")}</div>
+        <div className="svc-idle muted">{s.state === "missing" ? t("Not installed — see Packages") : t("Stopped")}</div>
       )}
       {s.conflict && s.state !== "running" && <PortOwner info={s.conflict} run={run} />}
       <div className="svc-foot">
@@ -504,7 +504,7 @@ function Downloads({ snap, run, busy }: { snap: Snapshot; run: Run; busy: Record
   const have = new Set(snap.installs.filter((i) => i.source === "wagon-r").map((i) => `${i.kind}/${i.version}`));
   return (
     <>
-      <div className="head"><div><h1>{t("Downloads")}</h1><p>{t("Official builds, unpacked into")} <span className="mono">{snap.home}\bin</span></p></div></div>
+      <div className="head"><div><h1>{t("Packages")}</h1><p>{t("Official builds, unpacked into")} <span className="mono">{snap.home}\bin</span></p></div></div>
       <div className="card">
         <table>
           <thead><tr><th>{t("Service")}</th><th>{t("Version")}</th><th>{t("Source")}</th><th></th></tr></thead>
@@ -521,7 +521,7 @@ function Downloads({ snap, run, busy }: { snap: Snapshot; run: Run; busy: Record
                     {have.has(key) ? <span style={{ color: "var(--accent)" }}>{t("Installed")}</span> : busy[key] ? (
                       <div className="bar" aria-label="progress"><span style={{ width: `${Math.round((p ?? 0) * 100)}%` }} /></div>
                     ) : (
-                      <button className="btn sm" onClick={() => run(key, () => invoke("download", { entry: e }), `${e.version} installed`)}>{t("Download")}</button>
+                      <button className="btn sm" onClick={() => run(key, () => invoke("download", { entry: e }), `${e.version} installed`)} title={t("Download & install")}>{t("Install")}</button>
                     )}
                   </td>
                 </tr>
