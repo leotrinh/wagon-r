@@ -41,7 +41,7 @@ const VI: Record<string, string> = {
   "Apply to all sites": "Áp dụng cho mọi site",
   "Use 2-24 letters, digits or dashes, e.g. wgt or test.": "Dùng 2-24 chữ, số hoặc gạch ngang, ví dụ wgt hoặc test.",
   "Now": "Hiện tại",
-  "Avoid .dev, .app and .local (browsers force HTTPS / slow mDNS).": "Tránh .dev, .app và .local (trình duyệt ép HTTPS / mDNS chậm).",
+  "Avoid .dev and .app (browsers force HTTPS).": "Tránh .dev và .app (trình duyệt ép HTTPS).",
   "sites moved to": "site đã chuyển sang",
   "Sites now use": "Site giờ dùng",
   "Move all sites to": "Chuyển mọi site sang",

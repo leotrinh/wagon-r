@@ -1465,7 +1465,7 @@ function DomainCard({ snap, run }: { snap: Snapshot; run: Run }) {
   const val = v.trim().replace(/^\.+/, "").toLowerCase();
   const ok = /^[a-z0-9]([a-z0-9-]{0,22}[a-z0-9])?$/.test(val) && val.length >= 2;
   const sample = snap.sites[0]?.name ?? "blog";
-  const presets = ["wgt", "test", "localhost"];
+  const presets = ["wgt", "test", "local", "localhost"];
   const apply = () => { setAsk(false); run("tld", async () => setRes(await invoke("set_tld", { tld: val })), `${t("Sites now use")} .${val}`); };
   return (
     <div className="card">
@@ -1482,7 +1482,7 @@ function DomainCard({ snap, run }: { snap: Snapshot; run: Run }) {
         </div>
         {!ok && v && <span className="msg warn">{t("Use 2-24 letters, digits or dashes, e.g. wgt or test.")}</span>}
         <span className="muted" style={{ fontSize: 12 }}>{t("Now")}: <b className="mono">{sample}.{cur}</b>{val !== cur && ok && <> → <b className="mono" style={{ color: "var(--accent)" }}>{sample}.{val}</b></>}
-          {" · "}{t("Avoid .dev, .app and .local (browsers force HTTPS / slow mDNS).")}</span>
+          {" · "}{t("Avoid .dev and .app (browsers force HTTPS).")}</span>
         {res && <span className="msg" style={{ color: "var(--accent)" }}>{res.sites} {t("sites moved to")} .{res.tld} · hosts: {res.hosts}{res.ssl ? " · HTTPS ✓" : ""}</span>}
       </div>
       {ask && (

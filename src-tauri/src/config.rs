@@ -182,8 +182,8 @@ pub fn resolve_home() -> (PathBuf, HomeSource) {
 pub fn check_tld(t: &str) -> anyhow::Result<()> {
     anyhow::ensure!((2..=24).contains(&t.len()) && t.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
         && !t.starts_with('-') && !t.ends_with('-'), "use 2-24 letters, digits or dashes, e.g. wgt or test");
-    const BLOCK: &[&str] = &["com", "net", "org", "io", "co", "vn", "info", "biz", "me", "dev", "app", "page", "new", "day", "foo", "zip", "mov", "local"];
-    anyhow::ensure!(!BLOCK.contains(&t), ".{t} is a public or reserved domain (browsers force HTTPS on .dev/.app; .local is mDNS): pick e.g. wgt, test or localhost");
+    const BLOCK: &[&str] = &["com", "net", "org", "io", "co", "vn", "info", "biz", "me", "dev", "app", "page", "new", "day", "foo", "zip", "mov"];
+    anyhow::ensure!(!BLOCK.contains(&t), ".{t} is a public or reserved domain (browsers force HTTPS on .dev/.app): pick e.g. wgt, test, local or localhost");
     Ok(())
 }
 
