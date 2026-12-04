@@ -22,12 +22,13 @@ interface Entry { kind: Kind; version: string; url: string; note?: string }
 
 const LABEL: Record<Kind, string> = { apache: "Apache", nginx: "Nginx", php: "PHP (FastCGI)", mysql: "MySQL", redis: "Redis", mailpit: "Mailpit" };
 const ALL_KINDS: Kind[] = ["apache", "nginx", "php", "mysql", "redis", "mailpit"];
-type Tab = "services" | "sites" | "config" | "logs" | "tools" | "downloads" | "settings";
+type Tab = "dashboard" | "services" | "sites" | "config" | "logs" | "tools" | "downloads" | "settings";
 
 const Icon = ({ d }: { d: string }) => (
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d={d} /></svg>
 );
 const ICONS: Record<Tab, string> = {
+  dashboard: "M4 13h6V4H4zM14 20h6v-9h-6zM14 8h6V4h-6zM4 20h6v-3H4z",
   services: "M4 6h16M4 12h16M4 18h16M7 6v0M7 12v0M7 18v0",
   sites: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM3 12h18M12 3c3 3.5 3 14.5 0 18M12 3c-3 3.5-3 14.5 0 18",
   logs: "M5 4h14v16H5zM8 8h8M8 12h8M8 16h5",
@@ -38,7 +39,7 @@ const ICONS: Record<Tab, string> = {
 };
 
 export default function App() {
-  const [tab, setTab] = useState<Tab>("services");
+  const [tab, setTab] = useState<Tab>("dashboard");
   useEffect(() => {
     const go = (e: Event) => setTab((e as CustomEvent<Tab>).detail);
     window.addEventListener("wagonr-nav", go);
@@ -127,7 +128,8 @@ export default function App() {
       <main className="main">
         {!snap ? <div className="empty">{t("Loading…")}</div> : (
           <>
-            {tab === "services" && <Services snap={snap} busy={busy} anyBusy={anyBusy} run={run} />}
+            {tab === "dashboard" && <Services view="dashboard" snap={snap} busy={busy} anyBusy={anyBusy} run={run} />}
+            {tab === "services" && <Services view="services" snap={snap} busy={busy} anyBusy={anyBusy} run={run} />}
             {tab === "sites" && <Sites snap={snap} busy={busy} run={run} />}
             {tab === "logs" && <Logs />}
             {tab === "config" && <Config snap={snap} busy={busy} run={run} />}
@@ -210,7 +212,9 @@ function Donut({ parts, size = 132, label, sub }: { parts: { v: number; c: strin
   );
 }
 
-function Services({ snap, busy, anyBusy, run }: { snap: Snapshot; busy: Record<string, boolean>; anyBusy: boolean; run: Run }) {
+function Services({ view, snap, busy, anyBusy, run }: { view: "dashboard" | "services"; snap: Snapshot; busy: Record<string, boolean>; anyBusy: boolean; run: Run }) {
+  const go = (tab: Tab) => window.dispatchEvent(new CustomEvent("wagonr-nav", { detail: tab }));
+  const dash = view === "dashboard";
   const installed = snap.services.filter((s) => s.state !== "missing");
   const running = snap.services.filter((s) => s.state === "running").length;
   const errors = snap.services.filter((s) => s.state === "error").length;
@@ -229,7 +233,7 @@ function Services({ snap, busy, anyBusy, run }: { snap: Snapshot; busy: Record<s
   return (
     <>
       <div className="head">
-        <div><h1>{t("Services")}</h1><p>{t("Home")} <span className="mono">{snap.home}</span></p></div>
+        <div><h1>{t(dash ? "Dashboard" : "Services")}</h1><p>{t("Home")} <span className="mono">{snap.home}</span></p></div>
         <div className="row">
           <button className="btn stopall" disabled={anyBusy || running === 0} onClick={() => run("all", () => invoke("stop_all"))}>{t("Stop All")}</button>
           {!allUp && <button className="btn primary" disabled={anyBusy} onClick={startAll}>{busy.all ? t("Starting…") : t("Start All")}</button>}
@@ -243,13 +247,14 @@ function Services({ snap, busy, anyBusy, run }: { snap: Snapshot; busy: Record<s
         </div>
       )}
       <InstallBanner busy={busy} run={run} snap={snap} />
+      {dash && <>
       <div className="dash">
-        <div className="card tile">
-          <div className="tile-l">{t("Services running")}</div>
+        <button className="card tile link" onClick={() => go("services")} title={t("Open Services")}>
+          <div className="tile-l">{t("Services running")} <span className="go">→</span></div>
           <div className="tile-v">{running}<span className="tile-of">/{installed.length}</span></div>
           <div className="pips">{installed.map((s) => <span key={s.kind} title={LABEL[s.kind]} className={`pip ${s.state}`} style={s.state === "running" ? { background: COLORS[s.kind] } : undefined} />)}</div>
           <div className="tile-s">{errors ? <span style={{ color: "var(--err)" }}>{errors} {t("need attention")}</span> : conflicts ? <span style={{ color: "var(--warn)" }}>{conflicts} {t("port conflicts")}</span> : t("All good")}</div>
-        </div>
+        </button>
         <div className="card tile">
           <div className="tile-l">{t("Stack memory")}</div>
           <div className="tile-v">{running ? fmtMem(stackMem) : "—"}</div>
@@ -262,23 +267,23 @@ function Services({ snap, busy, anyBusy, run }: { snap: Snapshot; busy: Record<s
           <div className="bar"><span style={{ width: `${m?.load ?? 0}%`, background: (m?.load ?? 0) > 85 ? "var(--err)" : (m?.load ?? 0) > 70 ? "var(--warn)" : "var(--accent)" }} /></div>
           <div className="tile-s">{m ? `${fmtMem(used)} / ${fmtMem(m.total)}` : ""}</div>
         </div>
-        <div className="card tile">
-          <div className="tile-l">{t("Sites")}</div>
+        <button className="card tile link" onClick={() => go("sites")} title={t("Open Sites")}>
+          <div className="tile-l">{t("Sites")} <span className="go">→</span></div>
           <div className="tile-v">{snap.sites.length}</div>
           <div className="tile-s mono">*.{snap.settings.tld}</div>
           <div className="tile-s">{t("in")} <span className="mono">www</span></div>
-        </div>
+        </button>
       </div>
       <div className="dash2">
         <div className="card">
-          <div className="title">{t("Memory by service")}</div>
+          <div className="title row" style={{ justifyContent: "space-between" }}>{t("Memory by service")}<button className="btn sm ghost" onClick={() => go("services")}>{t("Manage services")} →</button></div>
           <div className="donut-wrap">
             <Donut parts={snap.services.map((s) => ({ v: use(s.kind)?.mem ?? 0, c: COLORS[s.kind] }))} label={running ? fmtMem(stackMem) : "0 MB"} sub={m ? `${((stackMem / m.total) * 100).toFixed(1)}% ${t("of RAM")}` : ""} />
             <div className="legend">
               {snap.services.filter((s) => s.state !== "missing").map((s) => {
                 const u = use(s.kind);
                 return (
-                  <div key={s.kind} className={`lg ${u ? "" : "off"}`}>
+                  <div key={s.kind} className={`lg ${u ? "" : "off"}`} role="button" tabIndex={0} onClick={() => go("services")} title={t("Open Services")}>
                     <span className="sw" style={{ background: u ? COLORS[s.kind] : "var(--off)" }} />
                     <span>{LABEL[s.kind]}</span>
                     <span className="muted num">{u ? fmtMem(u.mem) : t(s.state)}</span>
@@ -302,9 +307,10 @@ function Services({ snap, busy, anyBusy, run }: { snap: Snapshot; busy: Record<s
           </div>
         </div>
       </div>
-      <div className="svc-grid">
+      </>}
+      {!dash && <div className="svc-grid">
         {snap.services.map((s) => <ServiceCard key={s.kind} s={s} snap={snap} use={use(s.kind)} hist={hist[s.kind] ?? []} busy={!!busy[s.kind] || !!busy.all} run={run} />)}
-      </div>
+      </div>}
     </>
   );
 }

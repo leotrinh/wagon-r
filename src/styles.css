@@ -230,3 +230,11 @@ body { font-feature-settings: "cv11", "ss01", "tnum"; }
 .btn.ghost { background: transparent; }
 @media (prefers-reduced-motion: reduce) { .bar > span { transition: none; } }
 .num { font-variant-numeric: tabular-nums; font-weight: 500; }
+.tile.link { text-align: left; font: inherit; color: inherit; cursor: pointer; transition: border-color .15s, transform .15s; }
+.tile.link:hover { border-color: var(--accent); }
+.tile.link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.tile .go { float: right; color: var(--muted); }
+.tile.link:hover .go { color: var(--accent); }
+.lg[role=button] { cursor: pointer; border-radius: 6px; padding: 2px 4px; margin: 0 -4px; }
+.lg[role=button]:hover { background: var(--bg); }
+.dash2 .card { display: flex; flex-direction: column; }
