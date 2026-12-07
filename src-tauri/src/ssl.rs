@@ -33,8 +33,10 @@ pub fn active(s: &Settings) -> bool {
 pub fn domains(s: &Settings) -> Vec<String> {
     let mut d = vec!["localhost".to_string(), "127.0.0.1".to_string()];
     for site in vhost::scan(s) {
-        d.push(site.domain.clone());
-        d.push(format!("*.{}", site.domain));
+        for x in site.all_domains() {
+            d.push(format!("*.{x}"));
+            d.push(x);
+        }
     }
     d
 }

@@ -14,12 +14,13 @@ type State = "stopped" | "running" | "error" | "missing";
 interface PortInfo { port: number; free: boolean; pid?: number; process?: string; path?: string; reserved?: [number, number] }
 interface Status { kind: Kind; state: State; version?: string; port: number; pid?: number; message?: string; conflict?: PortInfo }
 interface Install { kind: Kind; version: string; path: string; source: string }
-interface Site { name: string; domain: string; root: string }
+interface Site { name: string; domain: string; root: string; dir: string; stack: string; aliases: string[]; linked: boolean; modified: number }
+interface Probe { name: string; code: number; ms: number }
 interface Settings {
   www?: string | null; extra_bin_roots: string[]; tld: string;
   ports: { http: number; nginx: number; mysql: number; php_fcgi: number; https: number; nginx_https: number; redis: number; mailpit_smtp: number; mailpit_ui: number; postgres: number; mongodb: number };
   versions: Record<Kind, string | null>; start_all: string[]; theme: string;
-  ssl: boolean; start_all_on_launch: boolean; close_to_tray: boolean; lang: string;
+  ssl: boolean; auto_hosts?: boolean; aliases?: Record<string, string[]>; start_all_on_launch: boolean; close_to_tray: boolean; lang: string;
   php_ini: Record<string, string>; php_ext?: string[] | null;
 }
 interface Snapshot { settings: Settings; home: string; www: string; services: Status[]; installs: Install[]; sites: Site[]; legacy?: string | null; home_source: "env" | "portable" | "pointer" | "unset"; suggested_home: string; pointer_file: string }
@@ -377,76 +378,283 @@ function ServiceCard({ s, snap, use, hist, busy, run }: { s: Status; snap: Snaps
   );
 }
 
+const STACK: Record<string, { label: string; cls: string }> = {
+  laravel: { label: "Laravel", cls: "st-laravel" }, wordpress: { label: "WordPress", cls: "st-wp" },
+  php: { label: "PHP", cls: "st-php" }, node: { label: "Node", cls: "st-node" }, static: { label: "Static", cls: "st-static" },
+};
+const I = {
+  play: "M7 4v16l13-8z", globe: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM3 12h18M12 3c2.5 2.7 2.5 15.3 0 18M12 3c-2.5 2.7-2.5 15.3 0 18",
+  folder: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z", term: "M4 17l6-5-6-5M12 19h8",
+  code: "M8 6l-6 6 6 6M16 6l6 6-6 6", db: "M4 6c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3zM4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6",
+  link: "M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1",
+  trash: "M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3", lock: "M6 11h12v9H6zM8 11V8a4 4 0 0 1 8 0v3",
+  rocket: "M5 15c-1 1-2 4-2 4s3-1 4-2M14 4c3 0 6 3 6 6l-7 7-6-6zM9 13l-3-1 2-3h3M11 15l1 3 3-2v-3",
+  file: "M6 3h8l4 4v14H6zM14 3v4h4", upload: "M12 16V4M7 9l5-5 5 5M4 20h16", refresh: "M20 11a8 8 0 1 0-2 6M20 5v6h-6",
+  grid: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z", list: "M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01",
+};
+
 function Sites({ snap, busy, run }: { snap: Snapshot; busy: Record<string, boolean>; run: Run }) {
   const [tun, setTun] = useState<TunnelStatus | null>(null);
-  useEffect(() => { invoke<TunnelStatus>("tunnel_status").then(setTun); }, [snap, busy]);
-  const port = snap.settings.ports.http;
+  useEffect(() => { invoke<TunnelStatus>("tunnel_status").then(setTun).catch(() => {}); }, [snap, busy]);
+  const [probes, setProbes] = useState<Record<string, Probe>>({});
+  const webUp = snap.services.some((x) => (x.kind === "apache" || x.kind === "nginx") && x.state === "running");
+  const probe = useCallback(() => invoke<Probe[]>("site_probe").then((p) => setProbes(Object.fromEntries(p.map((x) => [x.name, x])))).catch(() => {}), []);
+  useEffect(() => { probe(); const id = setInterval(probe, 15000); return () => clearInterval(id); }, [probe, webUp, snap.sites.length]);
   const [creating, setCreating] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [mapping, setMapping] = useState<Site | null>(null);
+  const [deleting, setDeleting] = useState<Site | null>(null);
   const [dbs, setDbs] = useState<string[]>([]);
   const mysqlUp = snap.services.some((x) => x.kind === "mysql" && x.state === "running");
   useEffect(() => { if (mysqlUp) invoke<string[]>("list_dbs").then(setDbs).catch(() => setDbs([])); else setDbs([]); }, [mysqlUp, snap.sites.length, creating]);
   const [q, setQ] = useState("");
+  const [fStack, setFStack] = useState("all");
+  const [fState, setFState] = useState("all");
+  const [fSsl, setFSsl] = useState("all");
+  const [sort, setSort] = useState<"new" | "name" | "domain">("new");
+  const [view, setView] = useState<"list" | "grid">(() => (localStorage.getItem("wagonr-sites-view") as "list" | "grid") || "list");
+  useEffect(() => { localStorage.setItem("wagonr-sites-view", view); }, [view]);
+  const [sel, setSel] = useState<string | null>(null);
+
+  const st = snap.settings;
+  const apacheUp = snap.services.some((x) => x.kind === "apache" && x.state === "running");
+  const httpPort = apacheUp || !webUp ? st.ports.http : st.ports.nginx;
+  const sslOn = st.ssl;
+  const phpVer = snap.services.find((x) => x.kind === "php")?.version?.match(/\d+\.\d+(\.\d+)?/)?.[0];
+  const share = (s: Site) => tun?.shares.find((x) => x.site === s.name);
+  const urlOf = (s: Site, d = s.domain) => sslOn ? `https://${d}${st.ports.https === 443 ? "" : `:${st.ports.https}`}/` : `http://${d}${httpPort === 80 ? "" : `:${httpPort}`}/`;
+  const live = (s: Site) => { const p = probes[s.name]; return !!p && p.code > 0 && p.code < 500; };
   const ql = q.trim().toLowerCase();
-  const list = snap.sites.filter((s) => !ql || s.name.toLowerCase().includes(ql) || s.domain.toLowerCase().includes(ql) || s.root.toLowerCase().includes(ql)
-    || (tun?.shares.find((x) => x.site === s.name)?.url ?? "").toLowerCase().includes(ql));
+  const list = snap.sites
+    .filter((s) => !ql || [s.name, s.domain, s.dir, ...s.aliases, share(s)?.url ?? ""].some((x) => x.toLowerCase().includes(ql)))
+    .filter((s) => fStack === "all" || s.stack === fStack)
+    .filter((s) => fState === "all" || (fState === "up" ? live(s) : !live(s)))
+    .filter((s) => fSsl === "all" || (fSsl === "on") === sslOn)
+    .sort((x, y) => sort === "new" ? y.modified - x.modified : sort === "name" ? x.name.localeCompare(y.name) : x.domain.localeCompare(y.domain));
+  const running = snap.sites.filter(live).length;
+  const shared = snap.sites.filter((x) => share(x)).length;
+  const pct = (n: number) => snap.sites.length ? Math.round((n / snap.sites.length) * 100) : 0;
+  const picked = snap.sites.find((x) => x.name === sel) ?? null;
   const openDb = (db?: string) => run("db", async () => { const url = await invoke<string>("open_db", { db: db ?? null }); await invoke("open_path", { path: url }); });
+  const syncHosts = () => run("hosts", async () => { await invoke<boolean>("sync_hosts"); }, t("hosts file is in sync"));
+  const issueSsl = () => run("ssl", () => invoke("ssl_enable", { trust: !sslOn }), sslOn ? t("Certificate re-issued") : t("HTTPS on"));
+  const reload = () => run("reload", async () => { await invoke("reload_sites"); await probe(); }, t("Virtual hosts reloaded"));
+
+  // auto-sync hosts when the set of domains changes (one admin prompt per change)
+  const domKey = snap.sites.flatMap((x) => [x.domain, ...x.aliases]).sort().join(",");
+  const lastKey = useRef(domKey);
+  useEffect(() => {
+    if (lastKey.current === domKey) return;
+    lastKey.current = domKey;
+    if (st.auto_hosts) invoke<boolean>("sync_hosts").catch(() => {});
+  }, [domKey, st.auto_hosts]);
+
+  const pills = (s: Site) => {
+    const sh = share(s);
+    const p = probes[s.name];
+    return (
+      <div className="qa">
+        <button className="qa-b go" title={t("Open in browser")} aria-label={t("Open in browser")} onClick={() => invoke("open_url", { url: urlOf(s) })}><Icon d={I.play} /></button>
+        <button className="qa-b" title={t("Open folder")} aria-label={t("Open folder")} onClick={() => invoke("open_path", { path: s.dir })}><Icon d={I.folder} /></button>
+        <button className="qa-b" title={t("Open terminal here")} aria-label={t("Open terminal here")} onClick={() => run("term", () => invoke("open_terminal", { path: s.dir }))}><Icon d={I.term} /></button>
+        <button className="qa-b" title={t("Open in VS Code")} aria-label={t("Open in VS Code")} onClick={() => run("ed", () => invoke("open_editor", { path: s.dir }))}><Icon d={I.code} /></button>
+        <ShareButton name={s.name} domain={s.domain} share={sh} run={run} busy={busy} />
+        <button className="qa-b" title={t("Domain mapping")} aria-label={t("Domain mapping")} onClick={() => setMapping(s)}><Icon d={I.link} /></button>
+        <button className="qa-b" disabled={!mysqlUp} title={dbs.includes(s.name.replace(/-/g, "_")) ? `${t("Open database")} ${s.name.replace(/-/g, "_")}` : t("Database manager")} aria-label={t("Database")}
+          onClick={() => openDb(dbs.includes(s.name.replace(/-/g, "_")) ? s.name.replace(/-/g, "_") : undefined)}><Icon d={I.db} /></button>
+        <button className="qa-b danger" title={s.linked ? t("Remove link") : t("Delete site")} aria-label={t("Delete site")} onClick={() => setDeleting(s)}><Icon d={I.trash} /></button>
+        {p && p.code > 0 && <span className="sr-only">{p.code}</span>}
+      </div>
+    );
+  };
+  const status = (s: Site) => {
+    const p = probes[s.name];
+    if (!webUp) return <span className="pill off">{t("Stopped")}</span>;
+    if (!p) return <span className="pill off">…</span>;
+    if (p.code === 0) return <span className="pill bad" title={t("No answer")}>{t("No answer")}</span>;
+    const cls = p.code < 400 ? "good" : p.code < 500 ? "warn" : "bad";
+    return <span className={`pill ${cls}`} title={`HTTP ${p.code} · ${p.ms} ms`}>{p.code < 400 ? t("Running") : "HTTP " + p.code} <span className="num muted">{p.ms}ms</span></span>;
+  };
+  const stackBadge = (s: Site) => {
+    const k = STACK[s.stack] ?? STACK.static;
+    return <span className="stack-cell"><span className={`stk ${k.cls}`}>{k.label}</span>
+      {(s.stack === "php" || s.stack === "laravel" || s.stack === "wordpress") && phpVer && <span className="num muted">{phpVer}</span>}</span>;
+  };
+  const avatar = (s: Site) => <span className={`av ${(STACK[s.stack] ?? STACK.static).cls}`} aria-hidden>{s.stack === "wordpress" ? "W" : s.stack === "laravel" ? "L" : s.stack === "node" ? "JS" : <Icon d={I.globe} />}</span>;
+
   return (
     <>
       {creating && <NewSite snap={snap} run={run} onClose={() => setCreating(false)} />}
+      {importing && <ImportProject snap={snap} run={run} onClose={() => setImporting(false)} />}
+      {mapping && <DomainMap site={mapping} snap={snap} run={run} onClose={() => setMapping(null)} />}
+      {deleting && <DeleteSite site={deleting} run={run} onClose={() => setDeleting(null)} />}
       <div className="head">
-        <div><h1>{t("Sites")}</h1><p>{t("Every folder in")} <span className="mono">{snap.www}</span> becomes <span className="mono">name.{snap.settings.tld}</span></p></div>
-        <div className="row">
-          <button className="btn primary" onClick={() => setCreating(true)}>+ {t("New site")}</button>
-          <button className="btn" onClick={() => invoke("open_path", { path: snap.www })}>{t("Open www")}</button>
-          <button className="btn" disabled={!mysqlUp} title={mysqlUp ? "" : t("start MySQL first")} onClick={() => openDb()}>{t("Database")}</button>
-          <button className="btn" disabled={busy.reload} onClick={() => run("reload", () => invoke("reload_sites"), t("Virtual hosts reloaded"))}>{t("Reload vhosts")}</button>
-          <button className="btn" disabled={busy.hosts} onClick={() => run("hosts", async () => {
-            const changed = await invoke<boolean>("sync_hosts");
-            if (!changed) return;
-          }, "hosts file is in sync")}>{t("Sync hosts (admin)")}</button>
+        <div><h1>{t("Sites & projects")}</h1><p>{t("Every folder in")} <span className="mono">{snap.www}</span> {t("becomes")} <span className="mono">name.{st.tld}</span></p></div>
+      </div>
+
+      <div className="kpis">
+        <div className="card kpi"><span className="kpi-i"><Icon d={I.folder} /></span><div><div className="kpi-l">{t("Total projects")}</div><div className="kpi-v num">{snap.sites.length}</div></div></div>
+        <div className="card kpi"><span className="kpi-i good"><Icon d={I.play} /></span><div><div className="kpi-l">{t("Responding")}</div><div className="kpi-v num">{running}</div></div><span className="kpi-b">{pct(running)}%</span></div>
+        <div className="card kpi"><span className="kpi-i"><Icon d={I.lock} /></span><div><div className="kpi-l">{t("HTTPS on")}</div><div className="kpi-v num">{sslOn ? snap.sites.length : 0}</div></div><span className="kpi-b">{sslOn ? 100 : 0}%</span></div>
+        <div className="card kpi"><span className="kpi-i"><Icon d={I.rocket} /></span><div><div className="kpi-l">{t("Shared publicly")}</div><div className="kpi-v num">{shared}</div></div><span className="kpi-b">{t("now")}</span></div>
+      </div>
+
+      <div className="actbar">
+        <button className="btn primary" onClick={() => setCreating(true)}>+ {t("New site")}</button>
+        <button className="btn" onClick={() => setImporting(true)}><Icon d={I.upload} /> {t("Import project")}</button>
+        <button className="btn" onClick={() => invoke("open_path", { path: snap.www })}><Icon d={I.folder} /> {t("Open www")}</button>
+        <button className="btn" disabled={!picked} title={picked ? picked.domain : t("Select a site first")} onClick={() => picked && invoke("open_url", { url: urlOf(picked) })}><Icon d={I.globe} /> {t("Open in browser")}</button>
+        <button className="btn" disabled={busy.hosts} onClick={syncHosts}><Icon d={I.file} /> {t("Sync hosts")}</button>
+        <button className="btn" disabled={busy.ssl} onClick={issueSsl}><Icon d={I.lock} /> {sslOn ? t("Re-issue SSL") : t("Enable SSL")}</button>
+        <button className="btn" disabled={!picked} title={picked ? "" : t("Select a site first")} onClick={() => picked && setMapping(picked)}><Icon d={I.link} /> {t("Domain mapping")}</button>
+      </div>
+
+      <div className="filters">
+        <input type="search" placeholder={t("Search by name, folder or domain…")} value={q} onChange={(e) => setQ(e.target.value)} aria-label={t("Search sites")} />
+        <select value={fStack} onChange={(e) => setFStack(e.target.value)} aria-label="Stack">
+          <option value="all">{t("Stack: all")}</option>
+          {Object.entries(STACK).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}
+        </select>
+        <select value={fState} onChange={(e) => setFState(e.target.value)} aria-label={t("Status")}>
+          <option value="all">{t("Status: all")}</option><option value="up">{t("Responding")}</option><option value="down">{t("Not responding")}</option>
+        </select>
+        <select value={fSsl} onChange={(e) => setFSsl(e.target.value)} aria-label="SSL">
+          <option value="all">{t("SSL: all")}</option><option value="on">{t("With SSL")}</option><option value="off">{t("Without SSL")}</option>
+        </select>
+        <select value={sort} onChange={(e) => setSort(e.target.value as "new" | "name" | "domain")} aria-label={t("Sort")}>
+          <option value="new">{t("Sort: newest")}</option><option value="name">{t("Sort: name")}</option><option value="domain">{t("Sort: domain")}</option>
+        </select>
+        <div className="seg" role="group" aria-label={t("View")}>
+          <button className={view === "list" ? "on" : ""} onClick={() => setView("list")} title={t("List")} aria-label={t("List")}><Icon d={I.list} /></button>
+          <button className={view === "grid" ? "on" : ""} onClick={() => setView("grid")} title={t("Grid")} aria-label={t("Grid")}><Icon d={I.grid} /></button>
         </div>
       </div>
-      <div className="card">
-        {snap.sites.length > 0 && (
-          <div className="card-head row" style={{ justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
-            <input type="search" placeholder={t("Search by name, domain, folder or public URL")} value={q} onChange={(e) => setQ(e.target.value)}
-              style={{ flex: "1 1 260px", maxWidth: 420 }} aria-label={t("Search sites")} />
-            <span className="muted" style={{ fontSize: 12 }}>{list.length} / {snap.sites.length} {t("sites")}</span>
-          </div>
-        )}
-        {snap.sites.length === 0 ? <div className="empty">{t("No folders yet. Create one in www and press Reload vhosts.")}</div> : list.length === 0 ? <div className="empty">{t("No site matches")} "{q}"</div> : (
-          <table className="sites">
-            <thead><tr><th>{t("Domain")}</th><th>{t("Document root")}</th><th></th></tr></thead>
+
+      {snap.sites.length === 0 ? <div className="card"><div className="empty">{t("No folders yet. Create one in www and press Reload vhosts.")}</div></div>
+        : list.length === 0 ? <div className="card"><div className="empty">{t("No site matches")} "{q}"</div></div>
+        : view === "list" ? (
+        <div className="card table-wrap">
+          <table className="sites2">
+            <thead><tr><th>{t("Site / project")}</th><th>{t("Path")}</th><th>Stack</th><th>{t("Domain")}</th><th>SSL</th><th>{t("Port")}</th><th>{t("Status")}</th><th>{t("Quick actions")}</th></tr></thead>
             <tbody>
-              {list.map((s) => {
-                const url = snap.settings.ssl
-                  ? `https://${s.domain}${snap.settings.ports.https === 443 ? "" : `:${snap.settings.ports.https}`}/`
-                  : `http://${s.domain}${port === 80 ? "" : `:${port}`}/`;
-                return (
-                  <tr key={s.domain}>
-                    <td><a className="domain" href={url} target="_blank" rel="noreferrer">{s.domain}</a>
-                      {(() => { const sh = tun?.shares.find((x) => x.site === s.name); return sh ? (
-                        <div className="share-on"><span className="dot running" aria-hidden />
-                          <a href={sh.url} target="_blank" rel="noreferrer" className="mono" title={sh.url}>{sh.url.replace("https://", "")}</a></div>) : null; })()}
-                    </td>
-                    <td className="mono muted">{s.root}</td>
-                    <td style={{ whiteSpace: "nowrap", textAlign: "right" }}>
-                      <ShareButton name={s.name} domain={s.domain} share={tun?.shares.find((x) => x.site === s.name)} run={run} busy={busy} />
-                      <button className="icon-btn" title={t("Open folder")} aria-label={t("Open folder")} onClick={() => invoke("open_path", { path: s.root })}>
-                        <Icon d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></button>
-                      {dbs.includes(s.name.replace(/-/g, "_")) && (
-                        <button className="icon-btn" title={`${t("Open database")} ${s.name.replace(/-/g, "_")}`} aria-label={t("Open database")} onClick={() => openDb(s.name.replace(/-/g, "_"))}>
-                          <Icon d="M4 6c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3zM4 6v6c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6" /></button>
-                      )}
-                    </td>
-                  </tr>
-                );
-              })}
+              {list.map((s) => (
+                <tr key={s.name} className={sel === s.name ? "sel" : ""} onClick={() => setSel(s.name)}>
+                  <td><div className="who">{avatar(s)}<div><b>{s.name}</b><div className="muted sub">{(STACK[s.stack] ?? STACK.static).label}{s.linked ? " · " + t("linked") : ""}</div></div></div></td>
+                  <td><button className="path" title={s.dir} onClick={(e) => { e.stopPropagation(); invoke("open_path", { path: s.dir }); }}><Icon d={I.folder} /><span>{s.dir}</span></button></td>
+                  <td>{stackBadge(s)}</td>
+                  <td>
+                    <a className="dom" href={urlOf(s)} target="_blank" rel="noreferrer">{s.domain} ↗</a>
+                    {s.aliases.map((d) => <a key={d} className="dom alt" href={urlOf(s, d)} target="_blank" rel="noreferrer">{d}</a>)}
+                    {share(s) && <a className="dom pub" href={share(s)!.url} target="_blank" rel="noreferrer" title={share(s)!.url}>{share(s)!.url.replace("https://", "")}</a>}
+                  </td>
+                  <td>{sslOn ? <span className="pill good">✓ {t("Yes")}</span> : <span className="pill off">{t("No")}</span>}</td>
+                  <td className="num">{sslOn ? st.ports.https : httpPort}</td>
+                  <td>{status(s)}</td>
+                  <td onClick={(e) => e.stopPropagation()}>{pills(s)}</td>
+                </tr>
+              ))}
             </tbody>
           </table>
-        )}
+        </div>
+      ) : (
+        <div className="site-grid">
+          {list.map((s) => (
+            <div key={s.name} className={`card scard ${sel === s.name ? "sel" : ""}`} onClick={() => setSel(s.name)}>
+              <div className="who">{avatar(s)}<div style={{ minWidth: 0 }}><b>{s.name}</b><div className="muted sub ell" title={s.dir}>{s.dir}</div></div><span style={{ marginLeft: "auto" }}>{status(s)}</span></div>
+              <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>{stackBadge(s)}
+                <a className="dom" href={urlOf(s)} target="_blank" rel="noreferrer">{s.domain} ↗</a>
+                {sslOn && <span className="pill good">SSL</span>}</div>
+              <div onClick={(e) => e.stopPropagation()}>{pills(s)}</div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div className="card tools-strip">
+        <div className="ts-h"><b>{t("Project tools")}</b><span className="muted">{t("Everyday helpers for local sites")}</span></div>
+        <button className="ts-i" disabled={busy.hosts} onClick={syncHosts}><Icon d={I.file} /><b>{t("Sync hosts file")}</b><span>{t("Add every site domain (admin)")}</span></button>
+        <button className="ts-i" disabled={busy.ssl} onClick={issueSsl}><Icon d={I.lock} /><b>{t("Local SSL")}</b><span>{t("Trusted certificate for all sites")}</span></button>
+        <button className="ts-i" disabled={!picked} onClick={() => picked && setMapping(picked)}><Icon d={I.link} /><b>{t("Domain mapping")}</b><span>{picked ? picked.name : t("Select a site first")}</span></button>
+        <button className="ts-i" disabled={busy.reload} onClick={reload}><Icon d={I.refresh} /><b>{t("Reload vhosts")}</b><span>{t("Apply new folders now")}</span></button>
+        <button className="ts-i" disabled={!mysqlUp} onClick={() => openDb()}><Icon d={I.db} /><b>{t("Database manager")}</b><span>{mysqlUp ? "Adminer" : t("start MySQL first")}</span></button>
       </div>
+      <label className="autosync">
+        <input type="checkbox" className="switch" checked={!!st.auto_hosts} onChange={(e) => run("save", () => invoke("save_settings", { settings: { ...st, auto_hosts: e.target.checked } }))} />
+        <span>{t("Sync the hosts file automatically when sites change")}</span>
+      </label>
     </>
+  );
+}
+
+function ImportProject({ snap, run, onClose }: { snap: Snapshot; run: Run; onClose: () => void }) {
+  const [path, setPath] = useState("");
+  const [name, setName] = useState("");
+  const guess = (p: string) => (p.replace(/[\/]+$/, "").split(/[\/]/).pop() ?? "").toLowerCase().replace(/[^a-z0-9_-]/g, "-");
+  const go = () => run("link", async () => { await invoke<string>("site_link", { path, name: name || guess(path) }); await invoke("reload_sites"); onClose(); }, t("Project linked"));
+  return (
+    <div className="modal-bg" onClick={onClose}>
+      <form className="modal" role="dialog" aria-modal="true" aria-labelledby="imp-title" onClick={(e) => e.stopPropagation()} onSubmit={(e) => { e.preventDefault(); go(); }}>
+        <div className="modal-head"><span id="imp-title">{t("Import project")}</span></div>
+        <div className="modal-body" style={{ display: "grid", gap: 10 }}>
+          <p className="muted" style={{ margin: 0 }}>{t("Serve a project that lives in another folder. Wagon R links it into www (the project stays where it is).")}</p>
+          <label>{t("Project folder")}<input autoFocus value={path} onChange={(e) => setPath(e.target.value)} placeholder="D:Projectsmy-shop" /></label>
+          <label>{t("Site name")}<input value={name} onChange={(e) => setName(e.target.value)} placeholder={guess(path) || "my-shop"} /></label>
+          <div className="muted mono" style={{ fontSize: 12 }}>→ {(name || guess(path) || "name")}.{snap.settings.tld}</div>
+        </div>
+        <div className="row" style={{ justifyContent: "flex-end", gap: 8, padding: "0 18px 16px" }}>
+          <button type="button" className="btn" onClick={onClose}>{t("Cancel")}</button>
+          <button className="btn primary" disabled={!path.trim()}>{t("Import")}</button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+function DomainMap({ site, snap, run, onClose }: { site: Site; snap: Snapshot; run: Run; onClose: () => void }) {
+  const [txt, setTxt] = useState(site.aliases.join("\n"));
+  const go = () => run("alias", async () => {
+    await invoke("site_aliases", { name: site.name, aliases: txt.split(/[s,]+/).filter(Boolean) });
+    if (snap.settings.auto_hosts) await invoke("sync_hosts");
+    onClose();
+  }, t("Domains saved"));
+  return (
+    <div className="modal-bg" onClick={onClose}>
+      <form className="modal" role="dialog" aria-modal="true" aria-labelledby="map-title" onClick={(e) => e.stopPropagation()} onSubmit={(e) => { e.preventDefault(); go(); }}>
+        <div className="modal-head"><span id="map-title">{t("Domain mapping")} · {site.name}</span></div>
+        <div className="modal-body" style={{ display: "grid", gap: 10 }}>
+          <div>{t("Main domain")}: <b className="mono">{site.domain}</b></div>
+          <label>{t("Extra domains, one per line")}<textarea rows={4} autoFocus value={txt} onChange={(e) => setTxt(e.target.value)} placeholder={`${site.name}.local\nshop.test`} /></label>
+          <div className="muted" style={{ fontSize: 12 }}>{t("Each domain also gets *.subdomains. Press Sync hosts afterwards (or turn on automatic sync).")}</div>
+        </div>
+        <div className="row" style={{ justifyContent: "flex-end", gap: 8, padding: "0 18px 16px" }}>
+          <button type="button" className="btn" onClick={onClose}>{t("Cancel")}</button>
+          <button className="btn primary">{t("Save")}</button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+function DeleteSite({ site, run, onClose }: { site: Site; run: Run; onClose: () => void }) {
+  const [typed, setTyped] = useState("");
+  const go = () => run("del", async () => { const m = await invoke<string>("site_delete", { name: site.name }); onClose(); return m; }, site.linked ? t("Link removed") : t("Moved to the Recycle Bin"));
+  return (
+    <div className="modal-bg" onClick={onClose}>
+      <div className="modal" role="alertdialog" aria-modal="true" aria-labelledby="del-title" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-head"><span id="del-title">{site.linked ? t("Remove this linked project?") : t("Delete this site?")}</span></div>
+        <div className="modal-body" style={{ display: "grid", gap: 10 }}>
+          <div><b>{site.domain}</b><div className="mono muted" style={{ fontSize: 12, wordBreak: "break-all" }}>{site.dir}</div></div>
+          {site.linked
+            ? <div className="msg">{t("Only the link in www is removed. The project folder and its files stay untouched.")}</div>
+            : <div className="msg warn" style={{ margin: 0 }}>{t("The folder and all its files go to the Recycle Bin. Databases are not touched.")}</div>}
+          {!site.linked && <label>{t("Type the site name to confirm")}<input autoFocus value={typed} onChange={(e) => setTyped(e.target.value)} placeholder={site.name} /></label>}
+        </div>
+        <div className="row" style={{ justifyContent: "flex-end", gap: 8, padding: "0 18px 16px" }}>
+          <button className="btn" autoFocus={site.linked} onClick={onClose}>{t("Cancel")}</button>
+          <button className="btn danger" disabled={!site.linked && typed.trim() !== site.name} onClick={go}>{site.linked ? t("Remove link") : t("Delete site")}</button>
+        </div>
+      </div>
+    </div>
   );
 }
 

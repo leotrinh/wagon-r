@@ -58,6 +58,10 @@ pub struct Settings {
     pub extra_bin_roots: Vec<PathBuf>,
     /// Active Node.js / Python versions (shims in <home>/bin/shims).
     pub runtimes: crate::rt::Active,
+    /// Extra domains per site name (domain mapping), e.g. blog -> [blog.local, myblog.test].
+    pub aliases: std::collections::BTreeMap<String, Vec<String>>,
+    /// Add new sites to the hosts file automatically (one admin prompt per change).
+    pub auto_hosts: bool,
     pub tld: String,
     pub ports: Ports,
     pub versions: Versions,
@@ -87,6 +91,8 @@ impl Default for Settings {
             www: None,
             extra_bin_roots: vec![],
             runtimes: Default::default(),
+            aliases: Default::default(),
+            auto_hosts: false,
             tld: "wgt".into(),
             ports: Ports::default(),
             versions: Versions::default(),

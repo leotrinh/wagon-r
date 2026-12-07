@@ -33,7 +33,7 @@ pub fn parse_netstat(out: &str, port: u16) -> Option<u32> {
     })
 }
 
-fn quiet(cmd: &mut Command) -> &mut Command {
+pub fn quiet(cmd: &mut Command) -> &mut Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

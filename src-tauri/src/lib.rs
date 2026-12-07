@@ -593,6 +593,109 @@ async fn download(app: tauri::AppHandle, entry: downloader::Entry) -> R<String> 
 }
 
 /// Opens an http(s) link in the default browser (anchors do nothing inside the webview).
+/// HTTP status of every site (Sites page "status" column).
+#[tauri::command]
+async fn site_probe(app: tauri::AppHandle) -> Vec<vhost::Probe> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<App>();
+        let s = st.settings.lock().unwrap().clone();
+        let mut m = st.manager.lock().unwrap();
+        let port = if m.is_running(Kind::Apache) { s.ports.http } else if m.is_running(Kind::Nginx) { s.ports.nginx } else { return vec![] };
+        drop(m);
+        vhost::probe(&vhost::scan(&s), port)
+    }).await.unwrap_or_default()
+}
+
+/// Opens a terminal in a folder: Windows Terminal when present, else cmd.
+#[tauri::command]
+fn open_terminal(path: String) -> R<()> {
+    let p = std::path::PathBuf::from(&path);
+    if !p.is_dir() { return Err(format!("{path} is not a folder")); }
+    let wt = std::process::Command::new("wt").args(["-d", &path]).spawn();
+    if wt.is_ok() { return Ok(()); }
+    std::process::Command::new("cmd").args(["/C", "start", "", "cmd", "/K", "cd", "/d"]).arg(&path).spawn().map(|_| ()).map_err(e)
+}
+
+/// Opens a folder in VS Code (or Cursor), else in Explorer.
+#[tauri::command]
+fn open_editor(path: String) -> R<String> {
+    for ed in ["code", "cursor"] {
+        let ok = ports::quiet(&mut std::process::Command::new("cmd")).args(["/C", ed]).arg(&path).status().map(|s| s.success()).unwrap_or(false);
+        if ok { return Ok(ed.into()); }
+    }
+    std::process::Command::new("explorer").arg(&path).spawn().map_err(e)?;
+    Ok("explorer".into())
+}
+
+/// Import a project that lives elsewhere: link it into www as <name> (directory junction, no admin).
+#[tauri::command]
+fn site_link(app: State<App>, path: String, name: String) -> R<String> {
+    let s = app.settings.lock().unwrap().clone();
+    let src = std::path::PathBuf::from(path.trim());
+    if !src.is_dir() { return Err(format!("{} is not a folder", src.display())); }
+    let name = name.trim().to_lowercase();
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err("name: use letters, digits, - or _".into());
+    }
+    let dst = s.www().join(&name);
+    if dst.exists() { return Err(format!("{name} already exists in www")); }
+    if src.starts_with(s.www()) { return Err("that folder is already inside www".into()); }
+    let out = ports::quiet(&mut std::process::Command::new("cmd")).args(["/C", "mklink", "/J"]).arg(&dst).arg(&src).output().map_err(e)?;
+    if !out.status.success() { return Err(String::from_utf8_lossy(&out.stderr).trim().to_string()); }
+    Ok(format!("{name}.{}", s.tld))
+}
+
+/// Remove a site: a linked project only loses its link; a real folder goes to the Recycle Bin.
+#[tauri::command]
+async fn site_delete(app: tauri::AppHandle, name: String) -> R<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<App>();
+        let s = st.settings.lock().unwrap().clone();
+        let site = vhost::scan(&s).into_iter().find(|x| x.name == name).ok_or("site not found")?;
+        if site.linked {
+            std::fs::remove_dir(&site.dir).map_err(e)?;
+        } else {
+            let p = site.dir.display().to_string().replace('\'', "''");
+            let cmd = format!("Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory('{p}','OnlyErrorDialogs','SendToRecycleBin')");
+            let out = ports::quiet(&mut std::process::Command::new("powershell")).args(["-NoProfile", "-Command", &cmd]).output().map_err(e)?;
+            if site.dir.exists() { return Err(format!("could not move it to the Recycle Bin: {}", String::from_utf8_lossy(&out.stderr).trim())); }
+        }
+        {
+            let mut g = st.settings.lock().unwrap();
+            g.aliases.remove(&name);
+            g.save().map_err(e)?;
+        }
+        let s = st.settings.lock().unwrap().clone();
+        let mut m = st.manager.lock().unwrap();
+        for k in [Kind::Apache, Kind::Nginx] { if m.is_running(k) { let _ = m.restart(&s, k); } }
+        let _ = app.emit("services-changed", ());
+        Ok(if site.linked { "link removed (the project folder is untouched)".into() } else { "moved to the Recycle Bin".into() })
+    }).await.map_err(e)?
+}
+
+/// Domain mapping: set the extra domains of one site, then reload the web servers.
+#[tauri::command]
+async fn site_aliases(app: tauri::AppHandle, name: String, aliases: Vec<String>) -> R<Vec<String>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<App>();
+        let mut list: Vec<String> = aliases.iter().map(|a| a.trim().to_lowercase()).filter(|a| !a.is_empty()).collect();
+        list.dedup();
+        if let Some(bad) = list.iter().find(|a| !vhost::valid_domain(a)) { return Err(format!("not a valid domain: {bad}")); }
+        let s = {
+            let mut g = st.settings.lock().unwrap();
+            let taken: Vec<String> = vhost::scan(&g).into_iter().filter(|x| x.name != name).flat_map(|x| x.all_domains()).collect();
+            if let Some(d) = list.iter().find(|a| taken.contains(a)) { return Err(format!("{d} is already used by another site")); }
+            if list.is_empty() { g.aliases.remove(&name); } else { g.aliases.insert(name.clone(), list.clone()); }
+            g.save().map_err(e)?;
+            g.clone()
+        };
+        let mut m = st.manager.lock().unwrap();
+        for k in [Kind::Apache, Kind::Nginx] { if m.is_running(k) { m.restart(&s, k).map_err(e)?; } }
+        let _ = app.emit("services-changed", ());
+        Ok(list)
+    }).await.map_err(e)?
+}
+
 #[tauri::command]
 fn open_url(url: String) -> R<()> {
     if !(url.starts_with("http://") || url.starts_with("https://")) || url.contains('"') { return Err("not a web link".into()); }
@@ -782,7 +885,7 @@ pub fn run() {
             snapshot, service, start_all, stop_all, set_version, save_settings, port_check, reload_sites,
             sync_hosts, log_list, log_tail, log_clear, catalog, download, open_path, config_test,
             install_missing, missing, ssl_status, ssl_enable, ssl_disable, autostart_get, autostart_set,
-            import_inspect, import_run, create_site, list_dbs, open_db, move_legacy, set_home, open_url, set_tld, metrics, rt_state, rt_available, rt_install, rt_use, rt_remove, rt_add_path, mysql_sources, mysql_source_dbs, mysql_import, kill_pid, reset_reserved_ports, reveal_path, list_listeners, tunnel_status, tunnel_verify, site_share, site_unshare, php_exts, php_ext_set, php_ext_install, conf_get, conf_save
+            import_inspect, import_run, create_site, list_dbs, open_db, move_legacy, set_home, open_url, site_probe, open_terminal, open_editor, site_link, site_delete, site_aliases, set_tld, metrics, rt_state, rt_available, rt_install, rt_use, rt_remove, rt_add_path, mysql_sources, mysql_source_dbs, mysql_import, kill_pid, reset_reserved_ports, reveal_path, list_listeners, tunnel_status, tunnel_verify, site_share, site_unshare, php_exts, php_ext_set, php_ext_install, conf_get, conf_save
         ])
         .setup(move |app| {
             build_tray(app)?;
