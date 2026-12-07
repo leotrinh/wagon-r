@@ -5,6 +5,19 @@ export const setLang = (l: Lang) => { current = l === "vi" ? "vi" : "en"; docume
 export const t = (s: string): string => (current === "vi" ? VI[s] ?? s : s);
 
 const VI: Record<string, string> = {
+  "PID 4 is Windows (http.sys) and cannot be ended. Press Check what uses the port to find the service behind it.": "PID 4 là Windows (http.sys), không thể tắt. Bấm Kiểm tra cổng để xem dịch vụ nào đứng sau.",
+  "PID 4 is Windows (http.sys): it holds the port for a service and cannot be ended. Stop the service, or give this server another port in Settings.": "PID 4 là Windows (http.sys): nó giữ cổng thay cho một dịch vụ và không thể tắt. Hãy dừng dịch vụ đó, hoặc đổi cổng cho server này trong Cài đặt.",
+  "No http.sys registration found for this port (run Wagon R as admin to see more).": "Không tìm thấy đăng ký http.sys cho cổng này (chạy Wagon R bằng quyền admin để xem thêm).",
+  "Stop service (admin)": "Dừng dịch vụ (cần admin)",
+  "Stop + set Manual": "Dừng + chuyển sang Thủ công",
+  "Stop it now and do not start it with Windows": "Dừng ngay và không tự chạy cùng Windows",
+  "Manual": "Thủ công",
+  "Automatic": "Tự động",
+  "Disabled": "Đã tắt",
+  "is free now. You can start the service.": "đã trống. Có thể khởi động dịch vụ.",
+  "is in use.": "đang bị chiếm.",
+  "Check what uses the port": "Kiểm tra cổng đang bị dùng bởi gì",
+  "Check again whether the port is still taken": "Kiểm tra lại xem cổng còn bị chiếm không",
   "Local stack, zero drag": "Local stack, zero drag",
   "Loading…": "Đang tải…",
   "Services": "Dịch vụ",

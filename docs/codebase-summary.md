@@ -42,7 +42,7 @@ docs/                    this documentation
 | Services | `service`, `start_all`, `stop_all`, `set_version`, `port_check`, `config_test` |
 | Sites | `reload_sites`, `sync_hosts`, `create_site`, `list_dbs`, `open_db`, `open_path`, `reveal_path` |
 | Config | `conf_get`, `conf_save`, `php_exts`, `php_ext_set`, `php_ext_install` |
-| Ports | `list_listeners`, `kill_pid`, `reset_reserved_ports` |
+| Ports | `list_listeners`, `kill_pid`, `reset_reserved_ports`, `port_check_deep` (PID 4 → http.sys queues + Windows services via `netsh http show servicestate`), `stop_win_service` (elevated `net stop`, optional Manual start) |
 | Tunnel | `tunnel_status`, `tunnel_verify`, `site_share`, `site_unshare` |
 | Other | `ssl_*`, `autostart_get/set`, `import_inspect`, `import_run`, `move_legacy`, logs |
 

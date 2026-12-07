@@ -11,7 +11,9 @@ import { t, setLang, type Lang } from "./i18n";
 
 type Kind = "apache" | "nginx" | "php" | "mysql" | "postgres" | "mongodb" | "redis" | "mailpit";
 type State = "stopped" | "running" | "error" | "missing";
-interface PortInfo { port: number; free: boolean; pid?: number; process?: string; path?: string; reserved?: [number, number] }
+interface SysService { name: string; display?: string; state?: string; start_mode?: string }
+interface HttpOwner { queue?: string; urls: string[]; pids: number[]; image?: string; services: SysService[] }
+interface PortInfo { port: number; free: boolean; pid?: number; process?: string; path?: string; reserved?: [number, number]; http?: HttpOwner[] }
 interface Status { kind: Kind; state: State; version?: string; port: number; pid?: number; message?: string; conflict?: PortInfo }
 interface Install { kind: Kind; version: string; path: string; source: string }
 interface Site { name: string; domain: string; root: string; dir: string; stack: string; aliases: string[]; linked: boolean; modified: number }
@@ -357,7 +359,7 @@ function ServiceCard({ s, snap, use, hist, busy, run }: { s: Status; snap: Snaps
       ) : (
         <div className="svc-idle muted">{s.state === "missing" ? t("Not installed — see Packages") : t("Stopped")}</div>
       )}
-      {s.conflict && s.state !== "running" && <PortOwner info={s.conflict} run={run} />}
+      {s.state !== "running" && (s.conflict || (s.state === "error" && /in use|reserved/i.test(s.message ?? ""))) && <PortConflict port={s.port} initial={s.conflict} run={run} />}
       <div className="svc-foot">
         {versions.length ? (
           <select aria-label={`${LABEL[s.kind]} version`} value={s.version ?? ""} disabled={busy}
@@ -1310,10 +1312,69 @@ function PortOwner({ info, run }: { info: PortInfo; run: Run }) {
     </div>
   );
   return (
-    <div className="msg warn row" style={{ justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
-      <span>{t("Port")} {info.port} {t("is taken by")} <b className="mono">{info.process ?? t("another process")}</b>{info.pid ? ` (pid ${info.pid})` : ""}
-        {info.path && <span className="mono muted" style={{ display: "block", fontSize: 11, wordBreak: "break-all" }}>{info.path}</span>}</span>
-      <OwnerActions info={info} run={run} />
+    <div className="msg warn" style={{ display: "grid", gap: 8 }}>
+      <div className="row" style={{ justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+        <span>{t("Port")} {info.port} {t("is taken by")} <b className="mono">{info.process ?? t("another process")}</b>{info.pid ? ` (pid ${info.pid})` : ""}
+          {info.path && <span className="mono muted" style={{ display: "block", fontSize: 11, wordBreak: "break-all" }}>{info.path}</span>}</span>
+        <OwnerActions info={info} run={run} />
+      </div>
+      {info.pid === 4 && <HttpSysOwners info={info} run={run} />}
+    </div>
+  );
+}
+
+/** PID 4 cannot be killed: show the http.sys registrations and the Windows services behind them. */
+function HttpSysOwners({ info, run }: { info: PortInfo; run: Run }) {
+  const owners = info.http;
+  if (!owners) return <div className="muted" style={{ fontSize: 12 }}>{t("PID 4 is Windows (http.sys) and cannot be ended. Press Check what uses the port to find the service behind it.")}</div>;
+  const services = owners.flatMap((o) => o.services);
+  return (
+    <div style={{ display: "grid", gap: 6, fontSize: 13 }}>
+      <div className="muted" style={{ fontSize: 12 }}>{t("PID 4 is Windows (http.sys): it holds the port for a service and cannot be ended. Stop the service, or give this server another port in Settings.")}</div>
+      {owners.length === 0 && <div>{t("No http.sys registration found for this port (run Wagon R as admin to see more).")}</div>}
+      {owners.map((o, i) => (
+        <div key={i} className="mono" style={{ fontSize: 12, wordBreak: "break-all" }}>
+          {o.queue && <b>{o.queue} </b>}{o.urls.join(" ")}{o.pids.length ? ` · pid ${o.pids.join(", ")}` : ""}{o.image ? ` · ${o.image}` : ""}
+        </div>
+      ))}
+      {services.map((sv) => (
+        <div key={sv.name} className="row" style={{ justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+          <span><b className="mono">{sv.name}</b>{sv.display ? ` — ${sv.display}` : ""}{sv.state ? <span className="muted"> · {t(sv.state)}{sv.start_mode ? ` · ${t(sv.start_mode)}` : ""}</span> : null}</span>
+          <span className="row" style={{ gap: 6 }}>
+            <button className="btn sm" onClick={() => run("svc-" + sv.name, () => invoke("stop_win_service", { name: sv.name, manual: false }), `${t("Stopped")} ${sv.name}`)}>{t("Stop service (admin)")}</button>
+            {sv.start_mode !== "Manual" && sv.start_mode !== "Disabled" &&
+              <button className="btn sm ghost" title={t("Stop it now and do not start it with Windows")} onClick={() => run("svc-" + sv.name, () => invoke("stop_win_service", { name: sv.name, manual: true }), `${sv.name} → ${t("Manual")}`)}>{t("Stop + set Manual")}</button>}
+          </span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** Service card: port conflict summary with "Check what uses the port" and "Refresh". */
+function PortConflict({ port, initial, run }: { port: number; initial?: PortInfo; run: Run }) {
+  const [info, setInfo] = useState<PortInfo | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [freeNow, setFreeNow] = useState(false);
+  const probe = async (deep = true) => {
+    setChecking(true);
+    try {
+      const r = await invoke<PortInfo>(deep || info ? "port_check_deep" : "port_check", { port });
+      setFreeNow(r.free);
+      setInfo(r.free ? null : r);
+    } finally { setChecking(false); }
+  };
+  useEffect(() => { const un = listen("services-changed", () => { if (info) probe(); }); return () => { un.then((f) => f()); }; });
+  const shown = info ?? initial;
+  return (
+    <div style={{ display: "grid", gap: 6 }}>
+      {freeNow ? <div className="msg ok" style={{ margin: 0 }}>{t("Port")} {port} {t("is free now. You can start the service.")}</div>
+        : shown ? <PortOwner info={shown} run={run} />
+        : <div className="msg warn" style={{ margin: 0 }}>{t("Port")} {port} {t("is in use.")}</div>}
+      <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+        <button className="btn sm" disabled={checking} onClick={() => probe(true)}>{checking ? t("Checking…") : t("Check what uses the port")}</button>
+        <button className="btn sm ghost" disabled={checking} title={t("Check again whether the port is still taken")} onClick={() => probe(false)}>↻ {t("Refresh")}</button>
+      </div>
     </div>
   );
 }
@@ -1326,7 +1387,7 @@ function PortsPanel({ run, busy }: { run: Run; busy: Record<string, boolean> }) 
   useEffect(load, []);
   useEffect(() => { const un = listen("services-changed", load); return () => { un.then((f) => f()); }; }, []);
   const num = /^\d{1,5}$/.test(q.trim()) ? Number(q.trim()) : null;
-  const check = async () => { if (num) setOne(await invoke<PortInfo>("port_check", { port: num })); };
+  const check = async () => { if (num) setOne(await invoke<PortInfo>("port_check_deep", { port: num })); };
   const ql = q.trim().toLowerCase();
   const shown = (rows ?? []).filter((r) => !ql || String(r.port).includes(ql) || (r.process ?? "").toLowerCase().includes(ql) || String(r.pid) === ql);
   return (

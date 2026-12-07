@@ -347,3 +347,5 @@ table.sites2 td, table.sites2 th { padding: 9px 8px; }
 .main.pin .tools-strip { margin-top: 0; padding: 10px; }
 .main.pin .autosync { margin-top: -8px; }
 @media (max-height: 760px) { .main.pin .tools-strip .ts-i span, .main.pin .ts-h .muted { display: none; } }
+
+.msg.ok { color: var(--ok, #22c55e); padding: 8px 12px; border-radius: 8px; background: color-mix(in srgb, var(--ok, #22c55e) 9%, transparent); border: 1px solid color-mix(in srgb, var(--ok, #22c55e) 30%, transparent); }
