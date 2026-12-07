@@ -19,6 +19,8 @@ const VI: Record<string, string> = {
   "New site": "Tạo site",
   "Config": "Cấu hình",
   "Active PHP": "PHP đang dùng",
+  "Collapse sidebar": "Thu gọn menu",
+  "Expand sidebar": "Mở rộng menu",
   "Sites & projects": "Website & dự án",
   "becomes": "thành",
   "Total projects": "Tổng số dự án",

@@ -104,15 +104,20 @@ export default function App() {
       {toast && <div className={`toast ${toast.ok ? "ok" : ""}`} role="status" onClick={() => setToast(null)}>{toast.text}</div>}
     </>
   );
+  const [collapsed, setCollapsedS] = useState(() => localStorage.getItem("wagonr-side") === "1");
+  const setCollapsed = (v: boolean) => { setCollapsedS(v); localStorage.setItem("wagonr-side", v ? "1" : "0"); };
   return (
-    <div className="shell">
+    <div className={`shell ${collapsed ? "collapsed" : ""}`}>
       <aside className="side">
         <div className="brand">
           <img src="/logo.png" alt="" />
-          <div><div className="name">{t("Wagon R")}</div><div className="tag">{t("Local stack, zero drag")}</div></div>
+          <div className="label"><div className="name">{t("Wagon R")}</div><div className="tag">{t("Local stack, zero drag")}</div></div>
         </div>
+        <button className="nav collapse-btn" onClick={() => setCollapsed(!collapsed)} title={collapsed ? t("Expand sidebar") : t("Collapse sidebar")} aria-label={collapsed ? t("Expand sidebar") : t("Collapse sidebar")}>
+          <Icon d={collapsed ? "M9 6l6 6-6 6" : "M15 6l-6 6 6 6"} /><span className="label">{t("Collapse sidebar")}</span>
+        </button>
         {(Object.keys(ICONS) as Tab[]).filter((k) => k !== "settings").map((k) => (
-          <button key={k} className={`nav ${tab === k ? "active" : ""}`} onClick={() => setTab(k)} aria-current={tab === k}>
+          <button key={k} className={`nav ${tab === k ? "active" : ""}`} onClick={() => setTab(k)} aria-current={tab === k} title={t(k === "downloads" ? "Packages" : k[0].toUpperCase() + k.slice(1))}>
             <Icon d={ICONS[k]} /><span className="label">{t(k === "downloads" ? "Packages" : k[0].toUpperCase() + k.slice(1))}</span>
           </button>
         ))}
@@ -129,10 +134,10 @@ export default function App() {
           <button className="nav" style={{ width: "100%", padding: "6px 8px" }} onClick={() => setAbout(true)}>
             <Icon d="M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 11v6M12 7.5v0" /><span className="label">{t("About")}</span>
           </button>
-          <div className="mono" style={{ paddingLeft: 8 }}>v<span data-app-version>{APP_VERSION}</span> · MIT</div>
+          <div className="mono label" style={{ paddingLeft: 8 }}>v<span data-app-version>{APP_VERSION}</span> · MIT</div>
         </div>
       </aside>
-      <main className="main">
+      <main className={`main ${tab === "sites" ? "pin" : ""}`}>
         {!snap ? <div className="empty">{t("Loading…")}</div> : (
           <>
             <UpdatePrompt />
@@ -535,20 +540,20 @@ function Sites({ snap, busy, run }: { snap: Snapshot; busy: Record<string, boole
         : view === "list" ? (
         <div className="card table-wrap">
           <table className="sites2">
-            <thead><tr><th>{t("Site / project")}</th><th>{t("Path")}</th><th>Stack</th><th>{t("Domain")}</th><th>SSL</th><th>{t("Port")}</th><th>{t("Status")}</th><th>{t("Quick actions")}</th></tr></thead>
+            <thead><tr><th>{t("Site / project")}</th><th className="c-path">{t("Path")}</th><th>Stack</th><th>{t("Domain")}</th><th className="c-ssl">SSL</th><th className="c-port">{t("Port")}</th><th>{t("Status")}</th><th>{t("Quick actions")}</th></tr></thead>
             <tbody>
               {list.map((s) => (
                 <tr key={s.name} className={sel === s.name ? "sel" : ""} onClick={() => setSel(s.name)}>
                   <td><div className="who">{avatar(s)}<div><b>{s.name}</b><div className="muted sub">{(STACK[s.stack] ?? STACK.static).label}{s.linked ? " · " + t("linked") : ""}</div></div></div></td>
-                  <td><button className="path" title={s.dir} onClick={(e) => { e.stopPropagation(); invoke("open_path", { path: s.dir }); }}><Icon d={I.folder} /><span>{s.dir}</span></button></td>
+                  <td className="c-path"><button className="path" title={s.dir} onClick={(e) => { e.stopPropagation(); invoke("open_path", { path: s.dir }); }}><Icon d={I.folder} /><span>{s.dir}</span></button></td>
                   <td>{stackBadge(s)}</td>
                   <td>
                     <a className="dom" href={urlOf(s)} target="_blank" rel="noreferrer">{s.domain} ↗</a>
                     {s.aliases.map((d) => <a key={d} className="dom alt" href={urlOf(s, d)} target="_blank" rel="noreferrer">{d}</a>)}
                     {share(s) && <a className="dom pub" href={share(s)!.url} target="_blank" rel="noreferrer" title={share(s)!.url}>{share(s)!.url.replace("https://", "")}</a>}
                   </td>
-                  <td>{sslOn ? <span className="pill good">✓ {t("Yes")}</span> : <span className="pill off">{t("No")}</span>}</td>
-                  <td className="num">{sslOn ? st.ports.https : httpPort}</td>
+                  <td className="c-ssl">{sslOn ? <span className="pill good">✓ {t("Yes")}</span> : <span className="pill off">{t("No")}</span>}</td>
+                  <td className="num c-port">{sslOn ? st.ports.https : httpPort}</td>
                   <td>{status(s)}</td>
                   <td onClick={(e) => e.stopPropagation()}>{pills(s)}</td>
                 </tr>
