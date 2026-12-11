@@ -196,6 +196,7 @@ http {{
     default_type application/octet-stream;
     access_log "{logs}/nginx_access.log";
     sendfile off;
+{hash}
     upstream wagonr_php {{
 {members}    }}
     server {{
@@ -215,6 +216,16 @@ http {{
 }}
 "#,
         user = fwd(&user_file(s, Kind::Nginx)?),
+        hash = {
+            // Long names such as anonystick.local + *.anonystick.local do not fit nginx's default
+            // 32-byte bucket. Skip a directive the user already set (nginx rejects duplicates).
+            let u = fs::read_to_string(user_file(s, Kind::Nginx)?).unwrap_or_default();
+            let set = |k: &str| u.lines().any(|l| l.trim_start().starts_with(k));
+            let mut h = String::new();
+            if !set("server_names_hash_bucket_size") { h += "    server_names_hash_bucket_size 128;\n"; }
+            if !set("server_names_hash_max_size") { h += "    server_names_hash_max_size 4096;\n"; }
+            h
+        },
         logs = fwd(&s.logs()),
         tmp = fwd(&s.tmp()),
         listen = http_ports.iter().map(|p| format!("        listen {p} default_server;\n")).collect::<String>(),
