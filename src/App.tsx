@@ -98,6 +98,8 @@ export default function App() {
     finally { setBusy((b) => ({ ...b, [key]: false })); refresh(); }
   };
 
+  const [collapsed, setCollapsedS] = useState(() => localStorage.getItem("wagonr-side") === "1");
+  const setCollapsed = (v: boolean) => { setCollapsedS(v); localStorage.setItem("wagonr-side", v ? "1" : "0"); };
   const anyBusy = Object.values(busy).some(Boolean);
   if (tab === "settings" && snap) return (
     <>
@@ -106,8 +108,6 @@ export default function App() {
       {toast && <div className={`toast ${toast.ok ? "ok" : ""}`} role="status" onClick={() => setToast(null)}>{toast.text}</div>}
     </>
   );
-  const [collapsed, setCollapsedS] = useState(() => localStorage.getItem("wagonr-side") === "1");
-  const setCollapsed = (v: boolean) => { setCollapsedS(v); localStorage.setItem("wagonr-side", v ? "1" : "0"); };
   return (
     <div className={`shell ${collapsed ? "collapsed" : ""}`}>
       <aside className="side">
@@ -936,6 +936,13 @@ const STORE = "http://store.tinhtd.info";
 
 function About({ onClose }: { onClose: () => void }) {
   const open = (url: string) => invoke("open_path", { path: url });
+  const [upd, setUpd] = useState<{ state: string; detail?: string }>({ state: "" });
+  useEffect(() => {
+    const h = (e: Event) => setUpd((e as CustomEvent).detail);
+    window.addEventListener("wagonr-update-result", h);
+    return () => window.removeEventListener("wagonr-update-result", h);
+  }, []);
+  const checkUpdate = () => { setUpd({ state: "checking" }); window.dispatchEvent(new Event("wagonr-check-update")); };
   useEffect(() => {
     const k = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
     window.addEventListener("keydown", k);
@@ -955,6 +962,12 @@ function About({ onClose }: { onClose: () => void }) {
           <img src="/logo.png" alt="" style={{ width: 64, height: 64, borderRadius: 14 }} />
           <div style={{ fontSize: 20, fontWeight: 700 }}>Wagon R</div>
           <div className="muted" style={{ fontSize: 13 }}>{t("Version")} <span data-app-version>{APP_VERSION}</span></div>
+          <div className="row" style={{ justifyContent: "center", gap: 8, flexWrap: "wrap" }}>
+            <button className="btn sm" disabled={upd.state === "checking"} onClick={checkUpdate}>{upd.state === "checking" ? t("Checking…") : t("Check for updates")}</button>
+            {upd.state === "latest" && <span style={{ color: "var(--accent)", fontSize: 13 }}>{t("You have the latest version")}</span>}
+            {upd.state === "found" && <span style={{ color: "var(--accent)", fontSize: 13 }}>{t("New version")} {upd.detail}</span>}
+            {upd.state === "error" && <span className="msg err" style={{ fontSize: 12, margin: 0 }}>{t("Could not check for updates")}: {upd.detail}</span>}
+          </div>
           <div>{t("A fast, self-contained local web stack for Windows.")}</div>
           <div className="muted" style={{ fontSize: 13 }}>Made with <span style={{ color: "var(--err)" }}>❤️</span> by Leo</div>
           <div className="row" style={{ justifyContent: "center", marginTop: 6 }}>
@@ -1890,7 +1903,13 @@ function UpdatePrompt() {
     const timer = setTimeout(() => {
       check().then((x) => { if (x && x.version !== skip) setU(x); }).catch(() => { /* offline or no release feed */ });
     }, 2500);
-    return () => clearTimeout(timer);
+    // About → "Check for updates": always asks, ignores a skipped version, reports back.
+    const manual = () => {
+      const say = (state: string, detail = "") => window.dispatchEvent(new CustomEvent("wagonr-update-result", { detail: { state, detail } }));
+      check().then((x) => { if (x) { setU(x); say("found", x.version); } else say("latest"); }).catch((e) => say("error", String(e)));
+    };
+    window.addEventListener("wagonr-check-update", manual);
+    return () => { clearTimeout(timer); window.removeEventListener("wagonr-check-update", manual); };
   }, []);
   if (!u) return null;
   const install = async () => {
