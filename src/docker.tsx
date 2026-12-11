@@ -273,7 +273,8 @@ function LogsPane({ c }: { c: Ctr }) {
         {err && <div className="msg err">{err}</div>}
         {lines === null && !err && <div className="muted">{t("Loading…")}</div>}
         {lines && !shown.length && <div className="muted">{q ? t("No line matches the filter.") : t("No logs yet.")}</div>}
-        {shown.map((l, i) => { const [ts, msg] = fmt(l.text); return <div key={i} className={l.err || /\b(error|fatal|panic)\b/i.test(msg) ? "e" : /\bwarn/i.test(msg) ? "w" : ""}>{ts && <span className="ts">{ts}</span>}{msg}</div>; })}
+        {shown.map((l, i) => { const [ts, msg] = fmt(l.text); // many servers (nginx…) write normal notices to stderr: colour by content, mark stderr softly
+              return <div key={i} className={/\b(error|fatal|panic|crit|emerg|exception)\b/i.test(msg) ? "e" : /\bwarn/i.test(msg) ? "w" : l.err ? "s" : ""}>{ts && <span className="ts">{ts}</span>}{msg}</div>; })}
       </div>
     </>
   );

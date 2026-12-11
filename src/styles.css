@@ -415,3 +415,4 @@ table.sites2 td, table.sites2 th { padding: 9px 8px; }
 .dk-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 @media (max-width: 760px) { .dk-split { grid-template-columns: 1fr; grid-template-rows: minmax(200px, 40%) minmax(0, 1fr); } }
 @media (prefers-reduced-motion: reduce) { .dk-toggle, .dk-toggle span { transition: none; } }
+.dk-logs .s { color: color-mix(in srgb, var(--text) 75%, var(--warn)); }
