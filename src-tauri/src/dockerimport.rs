@@ -157,6 +157,39 @@ fn fingerprint(s: &crate::config::Settings, ep: &Endpoint, name: &str) -> anyhow
     Ok((fp, files))
 }
 
+/// "uid:gid\0path\0" for every symlink (paths are passed as arguments, never parsed by a shell).
+const LINK_OWNERS: &str = r#"cd /v && find . -type l -exec sh -c 'for f; do stat -c %u:%g "$f" | tr -d "\n"; printf "\0%s\0" "$f"; done' sh {} +"#;
+
+/// Keep only well-formed (owner, path) pairs from LINK_OWNERS output, ready for `xargs -0 -n2 chown -h`.
+pub fn link_owner_pairs(raw: &[u8]) -> Vec<u8> {
+    let parts: Vec<&[u8]> = raw.split(|b| *b == 0).collect();
+    let mut out = Vec::new();
+    for p in parts.chunks(2) {
+        if p.len() != 2 { break; }
+        let (o, f) = (p[0], p[1]);
+        let owner_ok = { let t = String::from_utf8_lossy(o); let mut it = t.split(':'); matches!((it.next(), it.next(), it.next()), (Some(u), Some(g), None) if !u.is_empty() && !g.is_empty() && u.chars().all(|c| c.is_ascii_digit()) && g.chars().all(|c| c.is_ascii_digit())) };
+        if !owner_ok || !f.starts_with(b"./") { continue; }
+        out.extend_from_slice(o); out.push(0); out.extend_from_slice(f); out.push(0);
+    }
+    out
+}
+
+fn fix_link_owners(s: &crate::config::Settings, dst: &Endpoint, name: &str) -> anyhow::Result<()> {
+    let mut a = cli(s, &src())?;
+    a.args(["run", "--rm", "-v", &format!("{name}:/v:ro"), HELPER, "sh", "-c", LINK_OWNERS]);
+    let o = quiet(&mut a).stdin(Stdio::null()).output()?;
+    if !o.status.success() { anyhow::bail!("reading link owners failed: {}", String::from_utf8_lossy(&o.stderr).trim()); }
+    let pairs = link_owner_pairs(&o.stdout);
+    if pairs.is_empty() { return Ok(()); }
+    let mut b = cli(s, dst)?;
+    b.args(["run", "--rm", "-i", "-v", &format!("{name}:/v"), HELPER, "sh", "-c", "cd /v && xargs -0 -r -n2 chown -h"]);
+    let mut w = quiet(&mut b).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
+    { use std::io::Write; w.stdin.take().ok_or_else(|| anyhow::anyhow!("no stdin"))?.write_all(&pairs)?; }
+    let wo = w.wait_with_output()?;
+    if !wo.status.success() { anyhow::bail!("setting link owners failed: {}", String::from_utf8_lossy(&wo.stderr).trim()); }
+    Ok(())
+}
+
 /// Copy one volume. A volume that already exists on the target is only filled when it is
 /// empty; when it holds the same data it is reported as already there; different data is
 /// never overwritten.
@@ -194,12 +227,48 @@ pub fn copy_volume(s: &crate::config::Settings, dst: &Endpoint, name: &str) -> a
     let ro = reader.wait_with_output()?;
     if !ro.status.success() { anyhow::bail!("reading {name} from Docker Desktop failed: {}", String::from_utf8_lossy(&ro.stderr).trim()); }
     if !wo.status.success() { anyhow::bail!("writing {name} failed: {}", String::from_utf8_lossy(&wo.stderr).trim()); }
+    fix_link_owners(s, dst, name)?;
 
     let (fp, files) = fingerprint(s, dst, name)?;
     out.fingerprint = fp.clone();
     out.same = fp == src_fp && files == src_files;
     if !out.same { out.note = format!("copied, but the check differs ({files} of {src_files} files)"); }
     Ok(out)
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct JobItem { pub name: String, pub ok: bool, pub copied: Option<Copied>, pub error: String }
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct Job { pub running: bool, pub current: String, pub total: usize, pub results: Vec<JobItem> }
+
+static JOB: std::sync::Mutex<Job> = std::sync::Mutex::new(Job { running: false, current: String::new(), total: 0, results: Vec::new() });
+
+pub fn job() -> Job { JOB.lock().unwrap().clone() }
+
+/// Copy volumes one after another in the background; `job()` reports progress.
+pub fn start_job(s: crate::config::Settings, dst: Endpoint, names: Vec<String>) -> anyhow::Result<()> {
+    if names.is_empty() { anyhow::bail!("nothing selected"); }
+    if let Some(bad) = names.iter().find(|n| !valid_volume(n)) { anyhow::bail!("invalid volume name {bad:?}"); }
+    {
+        let mut j = JOB.lock().unwrap();
+        if j.running { anyhow::bail!("a copy is already running"); }
+        *j = Job { running: true, current: String::new(), total: names.len(), results: Vec::new() };
+    }
+    std::thread::spawn(move || {
+        for n in names {
+            JOB.lock().unwrap().current = n.clone();
+            let item = match copy_volume(&s, &dst, &n) {
+                Ok(c) => JobItem { name: n, ok: c.same, copied: Some(c), error: String::new() },
+                Err(e) => JobItem { name: n, ok: false, copied: None, error: e.to_string() },
+            };
+            JOB.lock().unwrap().results.push(item);
+        }
+        let mut j = JOB.lock().unwrap();
+        j.running = false;
+        j.current.clear();
+    });
+    Ok(())
 }
 
 /// Start Docker Desktop (its window may open).
@@ -229,6 +298,14 @@ mod tests {
         assert!(!valid_volume("a/../b"));
         assert!(is_anonymous(&"ab".repeat(32)));
         assert!(!is_anonymous("cvaws_redis_data"));
+    }
+
+    #[test]
+    fn link_owners() {
+        let raw = b"999:999\0./mysql.sock\0root\0./x\00:0\0../etc\01000:1000\0./a b\nc\0dangling";
+        let p = link_owner_pairs(raw);
+        assert_eq!(p, b"999:999\0./mysql.sock\01000:1000\0./a b\nc\0".to_vec());
+        assert!(link_owner_pairs(b"").is_empty());
     }
 
     #[test]

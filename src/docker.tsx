@@ -1093,6 +1093,8 @@ interface ImportItem { name: string; project: string; anonymous: boolean; size: 
 interface ImportScan { installed: boolean; running: boolean; images: number; containers: number; items: ImportItem[] }
 interface Copied { name: string; files: number; fingerprint: string; same: boolean; skipped: boolean; note: string }
 type ImportRes = { ok: boolean; text: string };
+interface ImportJob { running: boolean; current: string; total: number; results: { name: string; ok: boolean; copied: Copied | null; error: string }[] }
+const jobText = (r: ImportJob["results"][number]) => r.copied ? (r.copied.skipped ? t("already there") : r.copied.same ? `✓ ${r.copied.files} ${t("files, check OK")}` : r.copied.note) : r.error;
 
 /** Copy named volumes out of Docker Desktop into the WSL engine (Docker Desktop is only read). */
 function ImportCard({ run, busy }: { run: Run; busy: Record<string, boolean> }) {
@@ -1112,18 +1114,24 @@ function ImportCard({ run, busy }: { run: Run; busy: Record<string, boolean> }) 
   };
   const picked = scan ? scan.items.filter((i) => sel[i.name]) : [];
   const total = picked.reduce((a, i) => a + Math.max(0, i.size), 0);
+  // the copy runs in the backend; poll it, and pick it up again when the page comes back
+  const poll = async (first = false) => {
+    const j = await invoke<ImportJob>("docker_import_job").catch(() => null);
+    if (!j) return;
+    if (first && !j.running && j.results.length === 0) return;
+    setRes(Object.fromEntries(j.results.map((r) => [r.name, { ok: r.ok, text: jobText(r) }])));
+    setNow(j.running ? (j.current || "…") : "");
+    if (first && !scan) doScan();
+    if (j.running) setTimeout(() => poll(), 1500); else if (!first) doScan();
+  };
+  useEffect(() => { poll(true); }, []); // eslint-disable-line react-hooks/exhaustive-deps
   const copyAll = async () => {
-    for (const i of picked) {
-      setNow(i.name);
-      try {
-        const c = await invoke<Copied>("docker_import_volume", { name: i.name });
-        setRes((r) => ({ ...r, [i.name]: { ok: c.same, text: c.skipped ? t("already there") : c.same ? `✓ ${c.files} ${t("files, check OK")}` : c.note } }));
-      } catch (e) {
-        setRes((r) => ({ ...r, [i.name]: { ok: false, text: String(e) } }));
-      }
-    }
-    setNow("");
-    doScan();
+    try {
+      await invoke("docker_import_run", { names: picked.map((i) => i.name) });
+      setRes({});
+      setNow("…");
+      setTimeout(() => poll(), 800);
+    } catch (e) { setErr(String(e)); }
   };
   const done = Object.values(res).filter((r) => r.ok).length;
   return (
