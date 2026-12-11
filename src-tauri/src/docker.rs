@@ -609,6 +609,26 @@ pub fn host_path(ep: &Endpoint, p: &str) -> String {
     }
 }
 
+/// Splits a command line like a shell would for simple cases: spaces, "double" and 'single' quotes.
+pub fn split_cmd(s: &str) -> Vec<String> {
+    let (mut out, mut cur, mut q, mut any) = (vec![], String::new(), None::<char>, false);
+    for c in s.chars() {
+        match (q, c) {
+            (None, '"' | '\'') => { q = Some(c); any = true; }
+            (Some(x), c) if c == x => q = None,
+            (None, c) if c.is_whitespace() => { if any { out.push(std::mem::take(&mut cur)); any = false; } }
+            (_, c) => { cur.push(c); any = true; }
+        }
+    }
+    if any { out.push(cur); }
+    out
+}
+
+fn is_win_path(p: &str) -> bool {
+    let b = p.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
+}
+
 pub fn run_body(ep: &Endpoint, s: &RunSpec) -> anyhow::Result<Value> {
     if !valid_image(&s.image) { anyhow::bail!("invalid image name {:?}", s.image); }
     let mut exposed = serde_json::Map::new();
@@ -622,8 +642,13 @@ pub fn run_body(ep: &Endpoint, s: &RunSpec) -> anyhow::Result<Value> {
     let mut binds = vec![];
     for m in &s.mounts {
         let (src, dst) = (m.source.trim(), m.target.trim());
+        let (dst, ro) = match dst.strip_suffix(":ro") { Some(d) => (d, true), None => (dst.strip_suffix(":rw").unwrap_or(dst), false) };
         if src.is_empty() || !dst.starts_with('/') { anyhow::bail!("mount needs a source and an absolute target (/data)"); }
-        binds.push(format!("{}:{dst}", host_path(ep, src)));
+        if src.starts_with("\\\\") || src.starts_with("//") { anyhow::bail!("network folders ({src}) cannot be mounted"); }
+        // dockerd would silently create a missing folder as an empty root-owned directory
+        if is_win_path(src) && !std::path::Path::new(src).is_dir() { anyhow::bail!("folder {src} does not exist"); }
+        if !is_win_path(src) && !src.starts_with('/') && !valid_ref(src) { anyhow::bail!("{src:?} is neither a folder nor a volume name"); }
+        binds.push(format!("{}:{dst}{}", host_path(ep, src), if ro { ":ro" } else { "" }));
     }
     for e in &s.env { if !e.contains('=') || e.starts_with('=') { anyhow::bail!("environment line {e:?} is not KEY=VALUE"); } }
     let restart = match s.restart.as_str() { "" | "no" => "no", "unless-stopped" => "unless-stopped", "always" => "always", "on-failure" => "on-failure", x => anyhow::bail!("unknown restart policy {x}") };
@@ -634,7 +659,7 @@ pub fn run_body(ep: &Endpoint, s: &RunSpec) -> anyhow::Result<Value> {
         "Labels": { "com.wagonr.created": "1" },
         "HostConfig": { "PortBindings": bindings, "Binds": binds, "RestartPolicy": { "Name": restart } },
     });
-    let cmd: Vec<&str> = s.command.split_whitespace().collect();
+    let cmd = split_cmd(&s.command);
     if !cmd.is_empty() { body["Cmd"] = serde_json::json!(cmd); }
     Ok(body)
 }
@@ -642,11 +667,17 @@ pub fn run_body(ep: &Endpoint, s: &RunSpec) -> anyhow::Result<Value> {
 /// Creates and starts a container; pulls the image first when the engine does not have it.
 pub fn run(ep: &Endpoint, s: &RunSpec) -> anyhow::Result<String> {
     let body = run_body(ep, s)?;
+    // A container may bind a port Windows already uses; localhost would then still reach the Windows program.
+    for p in s.ports.iter().filter(|p| p.host > 0 && !p.udp) {
+        if std::net::TcpListener::bind(("127.0.0.1", p.host)).is_err() {
+            anyhow::bail!("port {} is already used on this PC: pick another host port", p.host);
+        }
+    }
     let name = s.name.trim();
     if !name.is_empty() && (!valid_ref(name) || name.contains(':')) { anyhow::bail!("invalid container name {name:?}"); }
     let path = if name.is_empty() { "/containers/create".to_string() } else { format!("/containers/create?name={}", pct(name)) };
     let mut r = request(ep, "POST", &path, Some(&body), Duration::from_secs(60))?;
-    if r.status == 404 {
+    if r.status == 404 && String::from_utf8_lossy(&r.body).contains("No such image") {
         pull(ep, &s.image)?;
         r = request(ep, "POST", &path, Some(&body), Duration::from_secs(60))?;
     }
@@ -863,11 +894,20 @@ mod tests {
         assert_eq!(host_path(&wsl, "myvolume"), "myvolume");
         assert_eq!(host_path(&Endpoint::Pipe("docker_engine".into()), r"C:\x"), r"C:\x");
         let spec = RunSpec { image: "nginx:alpine".into(), ports: vec![PortMap { host: 8080, container: 80, udp: false }], env: vec!["A=1".into()],
-            mounts: vec![Mount { source: r"C:\www".into(), target: "/usr/share/nginx/html".into() }], restart: "unless-stopped".into(), command: "nginx -g daemon off;".into(), ..Default::default() };
+            mounts: vec![Mount { source: std::env::temp_dir().display().to_string(), target: "/usr/share/nginx/html".into() }], restart: "unless-stopped".into(), command: "nginx -g daemon off;".into(), ..Default::default() };
         let b = run_body(&wsl, &spec).unwrap();
         assert_eq!(b["HostConfig"]["PortBindings"]["80/tcp"][0]["HostPort"], "8080");
-        assert_eq!(b["HostConfig"]["Binds"][0], "/mnt/c/www:/usr/share/nginx/html");
+        assert!(b["HostConfig"]["Binds"][0].as_str().unwrap().starts_with("/mnt/c/") && b["HostConfig"]["Binds"][0].as_str().unwrap().ends_with(":/usr/share/nginx/html"));
         assert_eq!(b["Cmd"][3], "off;");
+        assert_eq!(split_cmd(r#"sh -c "echo hi there" 'a b'"#), vec!["sh", "-c", "echo hi there", "a b"]);
+        assert_eq!(split_cmd("  "), Vec::<String>::new());
+        let tmp = std::env::temp_dir();
+        let ro = RunSpec { image: "x".into(), mounts: vec![Mount { source: tmp.display().to_string(), target: "/w:ro".into() }], ..Default::default() };
+        assert!(run_body(&wsl, &ro).unwrap()["HostConfig"]["Binds"][0].as_str().unwrap().ends_with(":/w:ro"));
+        let missing = RunSpec { image: "x".into(), mounts: vec![Mount { source: r"Z:\no\such\dir".into(), target: "/w".into() }], ..Default::default() };
+        assert!(run_body(&wsl, &missing).unwrap_err().to_string().contains("does not exist"));
+        let unc = RunSpec { image: "x".into(), mounts: vec![Mount { source: r"\\srv\share".into(), target: "/w".into() }], ..Default::default() };
+        assert!(run_body(&wsl, &unc).is_err());
         assert!(run_body(&wsl, &RunSpec { image: "x".into(), env: vec!["NOEQ".into()], ..Default::default() }).is_err());
     }
 
