@@ -879,7 +879,11 @@ pub fn compose(s: &crate::config::Settings, ep: &Endpoint, dir: &str, files: &st
     let clean: String = strip_ansi(&out).lines()
         .filter(|l| !["Downloading", "Extracting", "Waiting", "Verifying Checksum", "Download complete", "Pulling fs layer", "Already exists", "Pull complete"].iter().any(|w| l.contains(w)))
         .collect::<Vec<_>>().join("\n");
-    if !o.status.success() { anyhow::bail!("{}", clean.trim()); }
+    if !o.status.success() {
+        // `up` of a service with `build:` needs buildx too: ask for the install instead of a raw error
+        if clean.contains("requires buildx") { anyhow::bail!("compose-missing: building an image needs the buildx plugin"); }
+        anyhow::bail!("{}", clean.trim());
+    }
     Ok(clean.trim().to_string())
 }
 

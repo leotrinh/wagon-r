@@ -395,7 +395,7 @@ function ProjectEditor({ p, wsl, onClose, onApply }: { p: ProjectInfo; wsl: bool
         <div className="modal-head"><span className="mono">{p.name}</span></div>
         <div className="dk-form">
           <div className="dk-seg">{files.map((f0) => <button key={f0} className={file === f0 ? "on" : ""} onClick={() => setFile(f0)}>{f0}</button>)}</div>
-          <span className="muted mono" style={{ fontSize: 11 }}>{p.dir}\\{file}{orig === null && text !== null ? ` · ${t("new file")}` : ""}</span>
+          <span className="muted mono" style={{ fontSize: 11 }}>{p.dir}{"\\"}{file}{orig === null && text !== null ? ` · ${t("new file")}` : ""}</span>
           {text === null ? <div className="empty">{msg || t("Loading…")}</div> : <textarea className="dk-inp dk-code" rows={18} value={text} onChange={(e) => setText(e.target.value)} spellCheck={false} />}
           {msg && text !== null && <span className="muted" style={{ fontSize: 12 }}>{msg}</span>}
           <div className="row" style={{ justifyContent: "flex-end", gap: 8, flexWrap: "wrap" }}>
