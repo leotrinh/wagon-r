@@ -432,3 +432,24 @@ table.sites2 td, table.sites2 th { padding: 9px 8px; }
 .brand.top { padding: 0; flex: none; gap: 10px; }
 .brand.top img { width: 30px; height: 30px; }
 @media (max-width: 560px) { .brand.top .label { display: none; } }
+
+.dk-term .dk-cmd { margin-bottom: 8px; }
+.dk-term .p { color: var(--accent); }
+.dk-dbar input.mono { background: var(--bg); border: 1px solid var(--border); color: var(--text); border-radius: 8px; padding: 6px 10px; font-size: 12.5px; min-width: 0; }
+.dk-crumbs { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 2px; font-size: 12.5px; min-width: 0; }
+.dk-crumbs button { border: 0; background: none; color: var(--text); cursor: pointer; padding: 2px 4px; border-radius: 5px; font: inherit; }
+.dk-crumbs button:hover { background: var(--bg); color: var(--accent); }
+.dk-files { flex: 1 1 auto; min-height: 0; display: grid; grid-template-columns: minmax(200px, 1fr) minmax(0, 1.4fr); }
+.dk-files:has(> :only-child) { grid-template-columns: 1fr; }
+.dk-flist { overflow: auto; min-height: 0; border-right: 1px solid var(--border); }
+.dk-frow { display: flex; align-items: center; gap: 8px; padding: 5px 12px; cursor: pointer; font-size: 13px; }
+.dk-frow:hover { background: color-mix(in srgb, var(--accent) 5%, transparent); }
+.dk-frow.sel { background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.dk-fname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dk-fsize { font-size: 11.5px; flex: none; }
+.dk-fdl { border: 0; background: none; color: var(--muted); cursor: pointer; padding: 2px 5px; border-radius: 5px; visibility: hidden; }
+.dk-frow:hover .dk-fdl { visibility: visible; }
+.dk-fdl:hover { color: var(--text); background: var(--bg); }
+.dk-fview { display: flex; flex-direction: column; min-height: 0; }
+.dk-fpre { margin: 0; flex: 1 1 auto; overflow: auto; padding: 10px 14px; font: 12px/1.55 var(--mono); background: var(--bg); white-space: pre; }
+@media (max-width: 900px) { .dk-files { grid-template-columns: 1fr; grid-template-rows: minmax(160px, 45%) minmax(0, 1fr); } .dk-flist { border-right: 0; border-bottom: 1px solid var(--border); } }

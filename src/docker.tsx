@@ -233,8 +233,12 @@ function Containers({ o, run, busy }: { o: Overview; run: Run; busy: Record<stri
   );
 }
 
+type DetailView = "info" | "stats" | "logs" | "terminal" | "files";
+const DETAIL_VIEWS: DetailView[] = ["info", "stats", "logs", "terminal", "files"];
+const VIEW_LABEL: Record<DetailView, string> = { info: "Info", stats: "Stats", logs: "Logs", terminal: "Terminal", files: "Files" };
+
 function CtrDetail({ c, run, busy }: { c: Ctr; run: Run; busy: Record<string, boolean> }) {
-  const [view, setView] = useState<"info" | "stats" | "logs">(() => (localStorage.getItem("wagonr-dk-view") as "info") || "logs");
+  const [view, setView] = useState<DetailView>(() => (DETAIL_VIEWS.includes(localStorage.getItem("wagonr-dk-view") as DetailView) ? localStorage.getItem("wagonr-dk-view") as DetailView : "logs"));
   const pick = (v: typeof view) => { setView(v); localStorage.setItem("wagonr-dk-view", v); };
   const on = c.state === "running";
   return (
@@ -247,7 +251,7 @@ function CtrDetail({ c, run, busy }: { c: Ctr; run: Run; busy: Record<string, bo
         </div>
         <div style={{ flex: 1 }} />
         <div className="dk-tabs" role="tablist">
-          {(["info", "stats", "logs"] as const).map((v) => <button key={v} role="tab" aria-selected={view === v} className={view === v ? "on" : ""} onClick={() => pick(v)}>{t(v === "info" ? "Info" : v === "stats" ? "Stats" : "Logs")}</button>)}
+          {DETAIL_VIEWS.map((v) => <button key={v} role="tab" aria-selected={view === v} className={view === v ? "on" : ""} onClick={() => pick(v)}>{t(VIEW_LABEL[v])}</button>)}
         </div>
       </div>
       <div className="dk-dbar">
@@ -259,6 +263,8 @@ function CtrDetail({ c, run, busy }: { c: Ctr; run: Run; busy: Record<string, bo
       {view === "logs" && <LogsPane c={c} />}
       {view === "stats" && <StatsPane c={c} />}
       {view === "info" && <InfoPane c={c} />}
+      {view === "terminal" && <TerminalPane c={c} run={run} />}
+      {view === "files" && <FilesPane c={c} run={run} />}
     </>
   );
 }
@@ -356,6 +362,131 @@ function InfoPane({ c }: { c: Ctr }) {
         <table className="dk-tbl"><tbody>{(v.Mounts as J[]).map((m, i) => <tr key={i}><th>{m.Type}</th><td className="mono">{m.Name || m.Source} → {m.Destination}{m.RW === false ? " (ro)" : ""}</td></tr>)}</tbody></table>
       ) : <div className="muted" style={{ fontSize: 13 }}>{t("No mounts")}</div>}
     </div>
+  );
+}
+
+// ------------------------------------------------------------------ terminal + files
+interface ExecOut { exit: number; lines: LogLine[] }
+
+function TerminalPane({ c, run }: { c: Ctr; run: Run }) {
+  const [line, setLine] = useState("");
+  const [hist, setHist] = useState<{ cmd: string; out?: ExecOut; err?: string }[]>([]);
+  const [busy, setBusy] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+  const on = c.state === "running";
+  useEffect(() => { if (box.current) box.current.scrollTop = box.current.scrollHeight; }, [hist]);
+  const go = async () => {
+    const cmd = line.trim();
+    if (!cmd || busy) return;
+    setBusy(true); setLine("");
+    try { const out = await invoke<ExecOut>("docker_exec", { id: c.id, line: cmd }); setHist((h) => [...h, { cmd, out }]); }
+    catch (e) { setHist((h) => [...h, { cmd, err: String(e) }]); }
+    finally { setBusy(false); }
+  };
+  const shell = () => run(`dk-sh-${c.id}`, () => invoke("docker_shell", { id: c.id }).catch((e) => { throw String(e).includes("compose-missing") ? t("Install Docker CLI + Compose on the Engine page first.") : e; }));
+  if (!on) return <div className="empty">{t("Start the container to run commands in it.")}</div>;
+  return (
+    <>
+      <div className="dk-dbar">
+        <span className="muted" style={{ fontSize: 12 }}>{t("Commands run with sh -c inside the container, without a TTY.")}</span>
+        <div style={{ flex: 1 }} />
+        <button className="btn sm primary" onClick={shell}>{t("Open interactive shell")}</button>
+      </div>
+      <div className="dk-logs dk-term" ref={box}>
+        {!hist.length && <div className="muted">{t("Type a command below, e.g. ls -la /, env, cat /etc/os-release")}</div>}
+        {hist.map((h, i) => (
+          <div key={i} className="dk-cmd">
+            <div className="p">$ {h.cmd}</div>
+            {h.err && <div className="e">{h.err}</div>}
+            {h.out?.lines.map((l, j) => <div key={j} className={l.err ? "s" : ""}>{l.text}</div>)}
+            {h.out && h.out.exit !== 0 && <div className="e">exit {h.out.exit}</div>}
+          </div>
+        ))}
+      </div>
+      <div className="dk-dbar">
+        <span className="mono muted">$</span>
+        <input className="mono" style={{ flex: 1 }} value={line} onChange={(e) => setLine(e.target.value)} onKeyDown={(e) => e.key === "Enter" && go()} placeholder={busy ? t("Running…") : "ls -la /"} disabled={busy} aria-label={t("Command")} spellCheck={false} />
+        <button className="btn sm" disabled={busy || !line.trim()} onClick={go}>{t("Run")}</button>
+        <button className="btn sm" disabled={!hist.length} onClick={() => setHist([])}>{t("Clear")}</button>
+      </div>
+    </>
+  );
+}
+
+interface FileEntry { name: string; kind: string; size: number; mtime: number }
+interface FileText { text: string; truncated: boolean; binary: boolean }
+
+function FilesPane({ c, run }: { c: Ctr; run: Run }) {
+  const [path, setPath] = useState("/");
+  const [list, setList] = useState<FileEntry[] | null>(null);
+  const [err, setErr] = useState("");
+  const [view, setView] = useState<{ path: string; f?: FileText; err?: string } | null>(null);
+  const up = useRef<HTMLInputElement>(null);
+  const on = c.state === "running";
+  const load = useCallback(async (p: string) => {
+    setErr(""); setList(null);
+    try { setList(await invoke<FileEntry[]>("docker_ls", { id: c.id, path: p })); } catch (e) { setErr(String(e)); }
+  }, [c.id]);
+  useEffect(() => { if (on) load(path); }, [load, path, on]);
+  const join = (n: string) => (path === "/" ? "/" : path + "/") + n;
+  const parts = path.split("/").filter(Boolean);
+  const open = async (e: FileEntry) => {
+    const p = join(e.name);
+    if (e.kind === "dir" || e.kind === "link") { if (e.kind === "dir") { setPath(p); setView(null); return; } }
+    setView({ path: p });
+    try { setView({ path: p, f: await invoke<FileText>("docker_cat", { id: c.id, path: p }) }); }
+    catch (x) { if (e.kind === "link") { setPath(p); setView(null); } else setView({ path: p, err: String(x) }); }
+  };
+  const download = (p: string) => run(`dk-dl`, async () => { const where = await invoke<string>("docker_download", { id: c.id, path: p }); invoke("reveal_path", { path: where }).catch(() => {}); }, t("Saved to Downloads"));
+  const upload = async (files: FileList | null) => {
+    if (!files?.length) return;
+    for (const file of Array.from(files)) {
+      if (file.size > 25 * 1024 * 1024) { await run("dk-up", async () => { throw t("File too large (25 MB max)"); }); continue; }
+      const data = Array.from(new Uint8Array(await file.arrayBuffer()));
+      await run("dk-up", () => invoke("docker_upload", { id: c.id, dir: path, name: file.name, data }), `${t("Uploaded")} ${file.name}`);
+    }
+    if (up.current) up.current.value = "";
+    load(path);
+  };
+  if (!on) return <div className="empty">{t("Start the container to browse its files.")}</div>;
+  return (
+    <>
+      <div className="dk-dbar">
+        <span className="dk-crumbs mono">
+          <button onClick={() => setPath("/")}>/</button>
+          {parts.map((p, i) => <React.Fragment key={i}><button onClick={() => setPath("/" + parts.slice(0, i + 1).join("/"))}>{p}</button><span className="muted">/</span></React.Fragment>)}
+        </span>
+        <div style={{ flex: 1 }} />
+        <button className="btn sm" onClick={() => load(path)} title={t("Refresh")}><I d={P.refresh} s={13} /></button>
+        <button className="btn sm" onClick={() => up.current?.click()}>{t("Upload here")}</button>
+        <input ref={up} type="file" multiple hidden onChange={(e) => upload(e.target.files)} />
+      </div>
+      <div className="dk-files">
+        <div className="dk-flist">
+          {err && <div className="empty msg err">{err}</div>}
+          {!list && !err && <div className="empty">{t("Loading…")}</div>}
+          {list && !list.length && <div className="empty">{t("Empty folder")}</div>}
+          {list?.map((e) => (
+            <div key={e.name} className={`dk-frow ${view?.path === join(e.name) ? "sel" : ""}`} role="button" tabIndex={0} onClick={() => open(e)} onKeyDown={(k) => k.key === "Enter" && open(e)}>
+              <span className="dk-ficon">{e.kind === "dir" ? "📁" : e.kind === "link" ? "↪" : "📄"}</span>
+              <span className="dk-fname mono">{e.name}</span>
+              <span className="muted dk-fsize">{e.kind === "dir" ? "" : fmtBytes(e.size)}</span>
+              {e.kind === "file" && <button className="dk-fdl" title={t("Download")} onClick={(x) => { x.stopPropagation(); download(join(e.name)); }}>⬇</button>}
+            </div>
+          ))}
+        </div>
+        {view && (
+          <div className="dk-fview">
+            <div className="dk-dbar"><span className="mono" style={{ fontSize: 12, wordBreak: "break-all" }}>{view.path}</span><div style={{ flex: 1 }} />
+              <button className="btn sm" onClick={() => download(view.path)}>{t("Download")}</button>
+              <button className="btn sm" onClick={() => setView(null)} aria-label={t("Close")}>×</button></div>
+            {view.err ? <div className="empty msg err">{view.err}</div> : !view.f ? <div className="empty">{t("Loading…")}</div> : view.f.binary
+              ? <div className="empty">{t("Binary file: download it to open.")}</div>
+              : <pre className="dk-fpre">{view.f.text}{view.f.truncated ? `\n… ${t("(first 256 KB shown)")}` : ""}</pre>}
+          </div>
+        )}
+      </div>
+    </>
   );
 }
 
@@ -660,6 +791,28 @@ function EngineSetup({ st, run, busy, reload }: { st: DockerState; run: Run; bus
   );
 }
 
+interface ShellState { distro?: string | null; cli: boolean; enabled: boolean; on_path: boolean; shims: string; wins?: string | null }
+function ShellCard({ run, busy }: { run: Run; busy: Record<string, boolean> }) {
+  const [st, setSt] = useState<ShellState | null>(null);
+  const load = useCallback(() => { invoke<ShellState>("docker_shell_state").then(setSt).catch(() => {}); }, []);
+  useEffect(load, [load]);
+  if (!st) return null;
+  const set = (on: boolean) => run("dk-shim", () => invoke("docker_shell_set", { on }).then(load), on ? t("docker is ready in new terminals") : t("Turned off"));
+  return (
+    <div style={{ display: "grid", gap: 8 }}>
+      <div className="row" style={{ justifyContent: "space-between" }}>
+        <b>{t("docker command in Windows terminals")}</b>
+        <Toggle on={st.enabled} label={t("docker command in Windows terminals")} onChange={(v) => { if (!busy["dk-shim"] && (st.cli || !v)) set(v); }} />
+      </div>
+      <span className="muted" style={{ fontSize: 13 }}>{t("Typing docker or docker compose in cmd/PowerShell runs them in the WSL engine, in the folder you are in. Turning it on adds the Wagon R shims folder to your user PATH; open a new terminal afterwards.")}</span>
+      {!st.cli && <span className="msg warn">{t("Install Docker CLI + Compose above first.")}</span>}
+      {st.enabled && st.wins && <span className="msg warn">{t("Another docker comes first on PATH and still wins until it is removed:")} <span className="mono">{st.wins}</span></span>}
+      {st.enabled && !st.wins && st.on_path && <span className="pill good" style={{ justifySelf: "start" }}>{t("docker → WSL engine in new terminals")}</span>}
+      <span className="muted mono" style={{ fontSize: 11 }}>{st.shims}</span>
+    </div>
+  );
+}
+
 function EngineView({ st, o, run, busy }: { st: DockerState; o: Overview; run: Run; busy: Record<string, boolean> }) {
   const [ask, setAsk] = useState<Ask>(null);
   const e = o.engine;
@@ -681,6 +834,7 @@ function EngineView({ st, o, run, busy }: { st: DockerState; o: Overview; run: R
         <EndpointField setting={st.setting} run={run} busy={busy} />
       </div>
       {wsl && <div className="card" style={{ padding: 16 }}><CliInstall run={run} busy={busy} /></div>}
+      {wsl && <div className="card" style={{ padding: 16 }}><ShellCard run={run} busy={busy} /></div>}
       <div className="card" style={{ padding: 16, display: "grid", gap: 10 }}>
         <b>{t("Clean up")}</b>
         <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
