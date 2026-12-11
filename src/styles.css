@@ -353,12 +353,12 @@ table.sites2 td, table.sites2 th { padding: 9px 8px; }
 /* Workspaces + Docker */
 .app-wrap { height: 100%; display: flex; flex-direction: column; min-height: 0; }
 .app-wrap > .shell { flex: 1 1 auto; min-height: 0; height: auto; }
-.ws-bar { display: flex; gap: 4px; padding: 6px 10px; background: var(--surface); border-bottom: 1px solid var(--border); overflow-x: auto; flex: none; }
-.ws-bar button { display: inline-flex; align-items: center; gap: 8px; border: 1px solid transparent; background: none; color: var(--muted); padding: 6px 14px; border-radius: 8px; cursor: pointer; font-weight: 600; white-space: nowrap; }
-.ws-bar button svg { width: 16px; height: 16px; }
-.ws-bar button:hover { color: var(--text); }
-.ws-bar button.on { background: var(--bg); color: var(--text); border-color: var(--border); }
-.ws-bar button.on svg { color: var(--accent); }
+.ws-bar { display: flex; align-items: center; gap: 14px; padding: 8px 14px; background: var(--surface); border-bottom: 1px solid var(--border); flex: none; min-width: 0; }
+.ws-tabs button { display: inline-flex; align-items: center; gap: 8px; border: 1px solid transparent; background: none; color: var(--muted); padding: 6px 14px; border-radius: 8px; cursor: pointer; font-weight: 600; white-space: nowrap; }
+.ws-tabs button svg { width: 16px; height: 16px; }
+.ws-tabs button:hover { color: var(--text); }
+.ws-tabs button.on { background: var(--bg); color: var(--text); border-color: var(--border); }
+.ws-tabs button.on svg { color: var(--accent); }
 .main.pin > .dk-root { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 14px; }
 .dk-root > * { flex: none; }
 .dk-root > .dk-split, .dk-root > .dk-tcard { flex: 1 1 auto; min-height: 220px; }
@@ -427,3 +427,8 @@ table.sites2 td, table.sites2 th { padding: 9px 8px; }
 
 .dk-out { margin: 0; max-height: 300px; overflow: auto; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 10px; font: 12px/1.5 var(--mono); white-space: pre-wrap; word-break: break-word; }
 .dk-out.err { color: var(--err); }
+
+.ws-tabs { display: flex; gap: 4px; overflow-x: auto; min-width: 0; }
+.brand.top { padding: 0; flex: none; gap: 10px; }
+.brand.top img { width: 30px; height: 30px; }
+@media (max-width: 560px) { .brand.top .label { display: none; } }

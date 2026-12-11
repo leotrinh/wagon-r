@@ -121,21 +121,23 @@ export default function App() {
   );
   return (
     <div className="app-wrap">
-    {mods.length > 1 && (
-      <div className="ws-bar" role="tablist" aria-label={t("Workspaces")}>
-        {mods.map((m) => (
-          <button key={m} role="tab" aria-selected={ws === m} className={ws === m ? "on" : ""} onClick={() => pickWs(m)}>
-            <Icon d={WS_ICON[m]} /><span>{m === "lamp" ? t("LAMP · Web stack") : "Docker"}</span>
-          </button>
-        ))}
+    <header className="ws-bar">
+      <div className="brand top">
+        <img src="/logo.png" alt="" />
+        <div className="label"><div className="name">{t("Wagon R")}</div><div className="tag">{t("Local stack, zero drag")}</div></div>
       </div>
-    )}
+      {mods.length > 1 && (
+        <div className="ws-tabs" role="tablist" aria-label={t("Workspaces")}>
+          {mods.map((m) => (
+            <button key={m} role="tab" aria-selected={ws === m} className={ws === m ? "on" : ""} onClick={() => pickWs(m)}>
+              <Icon d={WS_ICON[m]} /><span>{m === "lamp" ? t("LAMP · Web stack") : "Docker"}</span>
+            </button>
+          ))}
+        </div>
+      )}
+    </header>
     <div className={`shell ${collapsed ? "collapsed" : ""}`}>
       <aside className="side">
-        <div className="brand">
-          <img src="/logo.png" alt="" />
-          <div className="label"><div className="name">{t("Wagon R")}</div><div className="tag">{t("Local stack, zero drag")}</div></div>
-        </div>
         <button className="nav collapse-btn" onClick={() => setCollapsed(!collapsed)} title={collapsed ? t("Expand sidebar") : t("Collapse sidebar")} aria-label={collapsed ? t("Expand sidebar") : t("Collapse sidebar")}>
           <Icon d={collapsed ? "M9 6l6 6-6 6" : "M15 6l-6 6 6 6"} /><span className="label">{t("Collapse sidebar")}</span>
         </button>

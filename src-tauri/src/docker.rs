@@ -832,7 +832,10 @@ pub fn compose(s: &crate::config::Settings, ep: &Endpoint, dir: &str, files: &st
     std::thread::spawn(move || { let _ = tx.send(child.wait_with_output()); });
     let o = rx.recv_timeout(Duration::from_secs(1800)).map_err(|_| anyhow::anyhow!("compose did not finish within 30 min"))??;
     let out = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
-    let clean: String = strip_ansi(&out);
+    // layer-by-layer pull progress is noise in a dialog: keep the lines that say what happened
+    let clean: String = strip_ansi(&out).lines()
+        .filter(|l| !["Downloading", "Extracting", "Waiting", "Verifying Checksum", "Download complete", "Pulling fs layer", "Already exists", "Pull complete"].iter().any(|w| l.contains(w)))
+        .collect::<Vec<_>>().join("\n");
     if !o.status.success() { anyhow::bail!("{}", clean.trim()); }
     Ok(clean.trim().to_string())
 }
