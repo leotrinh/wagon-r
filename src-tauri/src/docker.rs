@@ -1070,6 +1070,175 @@ pub fn tar_single(name: &str, data: &[u8], mtime: u64) -> anyhow::Result<Vec<u8>
     Ok(out)
 }
 
+// ---------------------------------------------------------------- projects (compose folders) + overview numbers
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize, Default, PartialEq)]
+pub struct ProjectReg { pub name: String, pub dir: String }
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct ProjectInfo {
+    pub name: String,
+    /// Windows path when known (C:\…), else the engine's path.
+    pub dir: String,
+    pub files: String,
+    /// running | partial | stopped | empty
+    pub status: String,
+    pub running: usize,
+    pub total: usize,
+    pub unhealthy: usize,
+    pub created: i64,
+    pub registered: bool,
+    pub compose_file: Option<String>,
+}
+
+pub fn valid_project(n: &str) -> bool {
+    let b = n.as_bytes();
+    !b.is_empty() && b.len() <= 63 && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+/// /mnt/d/x/y → D:\x\y (paths compose saw inside WSL)
+pub fn mnt_to_win(p: &str) -> String {
+    let b = p.as_bytes();
+    if p.starts_with("/mnt/") && b.len() >= 6 && b[5].is_ascii_alphabetic() && (b.len() == 6 || b[6] == b'/') {
+        let rest = if b.len() > 7 { p[7..].replace('/', "\\") } else { String::new() };
+        return format!("{}:\\{rest}", (b[5] as char).to_ascii_uppercase());
+    }
+    p.to_string()
+}
+
+/// Registered projects plus the ones found on containers (compose labels).
+pub fn projects(reg: &[ProjectReg], ctrs: &[Ctr]) -> Vec<ProjectInfo> {
+    let mut map: std::collections::BTreeMap<String, ProjectInfo> = Default::default();
+    for c in ctrs.iter().filter(|c| !c.project.is_empty()) {
+        let p = map.entry(c.project.clone()).or_insert_with(|| ProjectInfo { name: c.project.clone(), dir: mnt_to_win(&c.workdir), files: c.config_files.clone(), created: c.created, ..Default::default() });
+        p.total += 1;
+        if c.state == "running" { p.running += 1; }
+        if c.status.contains("unhealthy") { p.unhealthy += 1; }
+        if c.created > 0 && (p.created == 0 || c.created < p.created) { p.created = c.created; }
+    }
+    for r in reg {
+        let p = map.entry(r.name.clone()).or_insert_with(|| ProjectInfo { name: r.name.clone(), ..Default::default() });
+        p.dir = r.dir.clone();
+        p.registered = true;
+    }
+    let mut out: Vec<ProjectInfo> = map.into_values().map(|mut p| {
+        p.status = match (p.running, p.total) { (_, 0) => "empty", (0, _) => "stopped", (r, t) if r == t => "running", _ => "partial" }.into();
+        if is_win_path(&format!("{}\\", p.dir.trim_end_matches('\\'))) {
+            p.compose_file = find_compose_file(&p.dir);
+            if p.created == 0 {
+                p.created = std::fs::metadata(&p.dir).and_then(|m| m.created()).ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
+            }
+        }
+        p
+    }).collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+fn win_dir(dir: &str) -> anyhow::Result<std::path::PathBuf> {
+    let d = dir.trim().trim_end_matches(['\\', '/']);
+    if !is_win_path(&format!("{d}\\")) || d.split(['\\', '/']).any(|x| x == "..") { anyhow::bail!("use a full folder path, e.g. D:\\docker\\shop"); }
+    Ok(std::path::PathBuf::from(format!("{d}\\")))
+}
+
+pub const PROJECT_FILES: &[&str] = &["compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml", "Dockerfile", ".env"];
+
+/// Creates (or adopts) a compose project folder. Never overwrites a file that exists.
+pub fn project_create(root: &std::path::Path, name: &str, dir: &str, mode: &str, compose: &str, dockerfile: &str) -> anyhow::Result<ProjectReg> {
+    if !valid_project(name) { anyhow::bail!("project names use lowercase letters, digits, - and _ (start with a letter or digit)"); }
+    let d = if dir.trim().is_empty() { root.join(name) } else { win_dir(dir)? };
+    match mode {
+        "existing" => {
+            if !d.is_dir() { anyhow::bail!("folder {} does not exist", d.display()); }
+            if find_compose_file(&d.display().to_string()).is_none() { anyhow::bail!("no compose.yaml / docker-compose.yml in {}", d.display()); }
+        }
+        "new" => {
+            if compose.trim().is_empty() { anyhow::bail!("the compose file is empty"); }
+            if d.is_dir() && find_compose_file(&d.display().to_string()).is_some() { anyhow::bail!("{} already has a compose file: use \"existing folder\"", d.display()); }
+            if !dockerfile.trim().is_empty() && d.join("Dockerfile").exists() { anyhow::bail!("{} already has a Dockerfile", d.display()); }
+            std::fs::create_dir_all(&d)?;
+            std::fs::write(d.join("compose.yaml"), compose.replace("\r\n", "\n"))?;
+            if !dockerfile.trim().is_empty() { std::fs::write(d.join("Dockerfile"), dockerfile.replace("\r\n", "\n"))?; }
+        }
+        _ => anyhow::bail!("unknown mode {mode}"),
+    }
+    Ok(ProjectReg { name: name.into(), dir: d.display().to_string().trim_end_matches('\\').to_string() })
+}
+
+fn project_path(dir: &str, file: &str) -> anyhow::Result<std::path::PathBuf> {
+    if !PROJECT_FILES.contains(&file) { anyhow::bail!("only {} can be edited here", PROJECT_FILES.join(", ")); }
+    Ok(win_dir(dir)?.join(file))
+}
+
+pub fn project_file_get(dir: &str, file: &str) -> anyhow::Result<Option<String>> {
+    let p = project_path(dir, file)?;
+    if !p.exists() { return Ok(None); }
+    let meta = std::fs::metadata(&p)?;
+    if meta.len() > 1024 * 1024 { anyhow::bail!("{file} is larger than 1 MB"); }
+    Ok(Some(std::fs::read_to_string(&p)?))
+}
+
+pub fn project_file_set(dir: &str, file: &str, text: &str) -> anyhow::Result<()> {
+    let p = project_path(dir, file)?;
+    if !p.parent().is_some_and(|x| x.is_dir()) { anyhow::bail!("folder {dir} does not exist"); }
+    std::fs::write(&p, text.replace("\r\n", "\n"))?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct DiskUse { pub images: u64, pub containers: u64, pub volumes: u64, pub build_cache: u64 }
+
+pub fn parse_df(v: &Value) -> DiskUse {
+    let sum = |arr: &str, f: &dyn Fn(&Value) -> Option<i64>| v.get(arr).and_then(|x| x.as_array()).map(|a| a.iter().filter_map(f).filter(|n| *n > 0).sum::<i64>() as u64).unwrap_or(0);
+    DiskUse {
+        images: v.get("LayersSize").and_then(|x| x.as_u64()).unwrap_or(0),
+        containers: sum("Containers", &|c| c.get("SizeRw").and_then(|x| x.as_i64())),
+        volumes: sum("Volumes", &|c| c.pointer("/UsageData/Size").and_then(|x| x.as_i64())),
+        build_cache: sum("BuildCache", &|c| c.get("Size").and_then(|x| x.as_i64())),
+    }
+}
+
+pub fn system_df(ep: &Endpoint) -> anyhow::Result<DiskUse> {
+    Ok(parse_df(&request(ep, "GET", "/system/df", None, Duration::from_secs(30))?.ok()?.json()?))
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct VmStats { pub mem_total: u64, pub mem_avail: u64, pub cpu: f64, pub disk_total: u64, pub disk_used: u64 }
+
+/// Parses: meminfo lines, two "cpu ..." lines of /proc/stat, one df -B1 line.
+pub fn parse_vm(txt: &str) -> VmStats {
+    let mut v = VmStats::default();
+    let mut cpus: Vec<Vec<u64>> = vec![];
+    for l in txt.lines() {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        match f.first().copied() {
+            Some("MemTotal:") => v.mem_total = f.get(1).and_then(|x| x.parse::<u64>().ok()).unwrap_or(0) * 1024,
+            Some("MemAvailable:") => v.mem_avail = f.get(1).and_then(|x| x.parse::<u64>().ok()).unwrap_or(0) * 1024,
+            Some("cpu") => cpus.push(f[1..].iter().filter_map(|x| x.parse().ok()).collect()),
+            Some(fs) if fs.starts_with('/') && f.len() >= 6 => {
+                v.disk_total = f[1].parse().unwrap_or(0);
+                v.disk_used = f[2].parse().unwrap_or(0);
+            }
+            _ => {}
+        }
+    }
+    if cpus.len() >= 2 && cpus[0].len() >= 4 && cpus[1].len() >= 4 {
+        let idle = |c: &Vec<u64>| c[3] + c.get(4).copied().unwrap_or(0);
+        let total = |c: &Vec<u64>| c.iter().take(8).sum::<u64>();
+        let (dt, di) = (total(&cpus[1]).saturating_sub(total(&cpus[0])), idle(&cpus[1]).saturating_sub(idle(&cpus[0])));
+        if dt > 0 { v.cpu = (((dt - di.min(dt)) as f64 / dt as f64) * 1000.0).round() / 10.0; }
+    }
+    v
+}
+
+/// RAM / CPU / disk of the WSL distro that runs dockerd.
+pub fn wsl_stats(distro: &str) -> anyhow::Result<VmStats> {
+    let o = wsl_sh(distro, "head -3 /proc/meminfo; head -1 /proc/stat; sleep 0.5; head -1 /proc/stat; df -B1 /var/lib/docker 2>/dev/null | tail -1", 20)?;
+    Ok(parse_vm(&o))
+}
+
 // ---------------------------------------------------------------- WSL engine
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -1319,6 +1488,37 @@ mod tests {
         let e = parse_listing(&[l("regular file|12|1700000000|/etc/hostname"), l("directory|4096|1700000001|/etc/nginx"), l("symbolic link|9|1|/etc/mtab"), LogLine { err: true, text: "find: x: Permission denied".into() }]);
         assert_eq!(e.iter().map(|x| (x.name.as_str(), x.kind.as_str())).collect::<Vec<_>>(), vec![("nginx", "dir"), ("hostname", "file"), ("mtab", "link")]);
         assert!(need_path("etc").is_err() && need_path("/etc\nx").is_err() && need_path("/etc/nginx").is_ok());
+    }
+
+    #[test]
+    fn projects_and_numbers() {
+        assert!(valid_project("leo-n8n") && valid_project("a1_b") && !valid_project("Leo") && !valid_project("-x") && !valid_project(""));
+        assert_eq!(mnt_to_win("/mnt/d/docker/shop"), r"D:\docker\shop");
+        assert_eq!(mnt_to_win("/home/leo/app"), "/home/leo/app");
+        let c = |p: &str, st: &str, status: &str, created: i64| Ctr { project: p.into(), state: st.into(), status: status.into(), created, workdir: format!("/mnt/c/x/{p}"), ..Default::default() };
+        let ctrs = vec![c("shop", "running", "Up", 5), c("shop", "exited", "Exited (0)", 3), c("blog", "running", "Up (unhealthy)", 9), c("", "running", "Up", 1)];
+        let reg = vec![ProjectReg { name: "notes".into(), dir: r"Z:\nope\notes".into() }, ProjectReg { name: "blog".into(), dir: r"D:\docker\blog".into() }];
+        let p = projects(&reg, &ctrs);
+        let s = |n: &str| p.iter().find(|x| x.name == n).unwrap().clone();
+        assert_eq!(p.len(), 3);
+        assert_eq!((s("shop").status.as_str(), s("shop").running, s("shop").total, s("shop").created), ("partial", 1, 2, 3));
+        assert_eq!(s("shop").dir, r"C:\x\shop");
+        assert_eq!((s("blog").status.as_str(), s("blog").unhealthy, s("blog").registered, s("blog").dir.as_str()), ("running", 1, true, r"D:\docker\blog"));
+        assert_eq!(s("notes").status, "empty");
+        let tmp = tempfile::tempdir().unwrap();
+        let rootp = tmp.path();
+        let r = project_create(rootp, "demo", "", "new", "services: {}\n", "FROM alpine\n").unwrap();
+        assert!(rootp.join("demo").join("compose.yaml").is_file() && rootp.join("demo").join("Dockerfile").is_file());
+        assert!(project_create(rootp, "demo", "", "new", "x", "").unwrap_err().to_string().contains("already has a compose file"));
+        assert!(project_create(rootp, "demo", &r.dir, "existing", "", "").is_ok());
+        assert!(project_create(rootp, "Bad", "", "new", "x", "").is_err());
+        assert!(project_file_get(&r.dir, "../secret").is_err());
+        project_file_set(&r.dir, ".env", "A=1\r\n").unwrap();
+        assert_eq!(project_file_get(&r.dir, ".env").unwrap().unwrap(), "A=1\n");
+        let df = parse_df(&serde_json::json!({"LayersSize": 100, "Containers": [{"SizeRw": 5}, {"SizeRw": -1}], "Volumes": [{"UsageData": {"Size": 7}}, {"UsageData": {"Size": -1}}], "BuildCache": [{"Size": 3}]}));
+        assert_eq!((df.images, df.containers, df.volumes, df.build_cache), (100, 5, 7, 3));
+        let vm = parse_vm("MemTotal:       1000 kB\nMemFree: 1 kB\nMemAvailable:    400 kB\ncpu  100 0 100 800 0 0 0 0 0 0\ncpu  150 0 150 850 0 0 0 0 0 0\n/dev/sdc 1000 250 750 25% /\n");
+        assert_eq!((vm.mem_total, vm.mem_avail, vm.cpu, vm.disk_total, vm.disk_used), (1024000, 409600, 66.7, 1000, 250));
     }
 
     /// Needs a running engine: cargo test --lib docker::tests::live -- --ignored --nocapture

@@ -294,6 +294,62 @@ async fn docker_shell_set(app: tauri::AppHandle, on: bool) -> R<()> {
 }
 
 #[tauri::command]
+async fn docker_projects(app: tauri::AppHandle) -> R<Vec<docker::ProjectInfo>> {
+    let reg = app.state::<App>().settings.lock().unwrap().docker_projects.clone();
+    blocking(move || {
+        let ctrs = docker_ep(&app).and_then(|ep| request_containers(&ep)).unwrap_or_default();
+        Ok(docker::projects(&reg, &ctrs))
+    }).await
+}
+
+fn request_containers(ep: &docker::Endpoint) -> anyhow::Result<Vec<docker::Ctr>> {
+    let v = docker::request(ep, "GET", "/containers/json?all=1", None, std::time::Duration::from_secs(8))?;
+    Ok(docker::parse_containers(&v.json()?))
+}
+
+/// Create a project folder (new compose file / Dockerfile) or adopt an existing one, and remember it.
+#[tauri::command]
+async fn docker_project_create(app: tauri::AppHandle, name: String, dir: String, mode: String, compose: String, dockerfile: String) -> R<docker::ProjectReg> {
+    blocking(move || {
+        let st = app.state::<App>();
+        let root = st.settings.lock().unwrap().home.join("docker");
+        let r = docker::project_create(&root, name.trim(), &dir, &mode, &compose, &dockerfile)?;
+        let mut s = st.settings.lock().unwrap();
+        s.docker_projects.retain(|p| p.name != r.name);
+        s.docker_projects.push(r.clone());
+        s.save()?;
+        Ok(r)
+    }).await
+}
+
+/// Forget a project (its folder, containers and volumes are not touched).
+#[tauri::command]
+fn docker_project_forget(app: State<App>, name: String) -> R<()> {
+    let mut s = app.settings.lock().unwrap();
+    s.docker_projects.retain(|p| p.name != name);
+    s.save().map_err(e)
+}
+
+#[tauri::command]
+fn docker_project_file(dir: String, file: String) -> R<Option<String>> { docker::project_file_get(&dir, &file).map_err(e) }
+
+#[tauri::command]
+fn docker_project_save(dir: String, file: String, text: String) -> R<()> { docker::project_file_set(&dir, &file, &text).map_err(e) }
+
+#[derive(Serialize)]
+struct DockerNumbers { df: Option<docker::DiskUse>, vm: Option<docker::VmStats> }
+
+/// Disk use of Docker and, for a WSL engine, RAM / CPU / disk of the distro.
+#[tauri::command]
+async fn docker_numbers(app: tauri::AppHandle) -> R<DockerNumbers> {
+    blocking(move || {
+        let ep = docker_ep(&app)?;
+        let vm = match &ep { docker::Endpoint::Wsl(d) => docker::wsl_stats(d).ok(), _ => None };
+        Ok(DockerNumbers { df: docker::system_df(&ep).ok(), vm })
+    }).await
+}
+
+#[tauri::command]
 async fn docker_prune(app: tauri::AppHandle, what: String) -> R<u64> {
     blocking(move || docker::prune(&docker_ep(&app)?, &what)).await
 }
@@ -355,7 +411,8 @@ fn save_settings(app: State<App>, settings: Settings) -> R<()> {
     let modules = cur.modules.clone();
     let docker_endpoint = cur.docker_endpoint.clone();
     let docker_shim = cur.docker_shim;
-    *cur = Settings { home, tld, modules, docker_endpoint, docker_shim, ..settings };
+    let docker_projects = cur.docker_projects.clone();
+    *cur = Settings { home, tld, modules, docker_endpoint, docker_shim, docker_projects, ..settings };
     cur.save().map_err(e)
 }
 
@@ -1113,7 +1170,8 @@ pub fn run() {
             install_missing, missing, ssl_status, ssl_enable, ssl_disable, autostart_get, autostart_set,
             import_inspect, import_run, create_site, list_dbs, open_db, move_legacy, set_home, open_url, site_probe, open_terminal, open_editor, site_link, site_delete, site_aliases, set_tld, metrics, rt_state, rt_available, rt_install, rt_use, rt_remove, rt_add_path, mysql_sources, mysql_source_dbs, mysql_import, kill_pid, reset_reserved_ports, port_check_deep, stop_win_service, reveal_path, list_listeners, tunnel_status, tunnel_verify, site_share, site_unshare, php_exts, php_ext_set, php_ext_install, conf_get, conf_save,
             docker_overview, docker_action, docker_project, docker_logs, docker_inspect, docker_stats, docker_remove, docker_prune, docker_wsl_check, docker_wsl_engine, docker_set_endpoint, set_module, docker_pull, docker_run, docker_cli_state, docker_cli_install, docker_compose, docker_find_compose,
-            docker_exec, docker_shell, docker_ls, docker_cat, docker_download, docker_upload, docker_shell_state, docker_shell_set
+            docker_exec, docker_shell, docker_ls, docker_cat, docker_download, docker_upload, docker_shell_state, docker_shell_set,
+            docker_projects, docker_project_create, docker_project_forget, docker_project_file, docker_project_save, docker_numbers
         ])
         .setup(move |app| {
             build_tray(app)?;

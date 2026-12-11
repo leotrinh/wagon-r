@@ -90,6 +90,8 @@ pub struct Settings {
     pub modules: Vec<String>,
     /// Write docker / docker-compose shims (Windows terminals use the WSL engine).
     pub docker_shim: bool,
+    /// Compose projects added in the Docker workspace (name + folder).
+    pub docker_projects: Vec<crate::docker::ProjectReg>,
 }
 
 pub const MODULES: &[&str] = &["lamp", "docker"];
@@ -125,6 +127,7 @@ impl Default for Settings {
             docker_endpoint: String::new(),
             modules: vec!["lamp".into()],
             docker_shim: false,
+            docker_projects: vec![],
         }
     }
 }
