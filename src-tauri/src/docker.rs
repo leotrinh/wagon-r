@@ -1,0 +1,744 @@
+//! Docker workspace: a small Docker Engine API client, so containers can be managed
+//! without Docker Desktop. It speaks HTTP/1.1 itself (one request per connection,
+//! `Connection: close`) over one of three transports:
+//! - a Windows named pipe (`npipe:docker_engine`, `npipe:kiri`, Docker Desktop's pipe),
+//! - TCP (`tcp://127.0.0.1:2375`),
+//! - a WSL distro running dockerd (`wsl:Ubuntu`): each request goes through
+//!   `wsl.exe -u root -e python3` bridged to /var/run/docker.sock.
+//! No compose binary is needed for list/start/stop: compose projects are read from labels.
+
+use serde::Serialize;
+use serde_json::Value;
+use std::io::{Read, Write};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
+
+const MAX_BODY: usize = 32 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Endpoint {
+    Pipe(String),
+    Tcp(String),
+    Wsl(String),
+}
+
+impl Endpoint {
+    /// `npipe:name`, `npipe:////./pipe/name`, `\\.\pipe\name`, `tcp://host:port`, `wsl:Distro`.
+    pub fn parse(s: &str) -> Option<Endpoint> {
+        let s = s.trim();
+        let ok_name = |n: &str| !n.is_empty() && n.len() <= 120 && n.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+        if let Some(r) = s.strip_prefix("npipe:") {
+            let n = r.trim_start_matches('/').trim_start_matches("./pipe/").trim_start_matches(".\\pipe\\");
+            let n = n.rsplit(['/', '\\']).next().unwrap_or("");
+            return ok_name(n).then(|| Endpoint::Pipe(n.into()));
+        }
+        if let Some(n) = s.strip_prefix(r"\\.\pipe\") {
+            return ok_name(n).then(|| Endpoint::Pipe(n.into()));
+        }
+        if let Some(r) = s.strip_prefix("tcp://") {
+            let r = r.trim_end_matches('/');
+            let (h, p) = r.rsplit_once(':')?;
+            let port: u16 = p.parse().ok()?;
+            let host_ok = !h.is_empty() && h.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+            return (host_ok && port > 0).then(|| Endpoint::Tcp(format!("{h}:{port}")));
+        }
+        if let Some(d) = s.strip_prefix("wsl:") {
+            return ok_name(d).then(|| Endpoint::Wsl(d.into()));
+        }
+        None
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Endpoint::Pipe(n) => format!("npipe:{n}"),
+            Endpoint::Tcp(a) => format!("tcp://{a}"),
+            Endpoint::Wsl(d) => format!("wsl:{d}"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- HTTP
+
+#[derive(Debug)]
+pub struct Resp {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
+impl Resp {
+    pub fn json(&self) -> anyhow::Result<Value> {
+        if self.body.is_empty() { return Ok(Value::Null); }
+        Ok(serde_json::from_slice(&self.body)?)
+    }
+    fn ok(self) -> anyhow::Result<Resp> {
+        if (200..300).contains(&self.status) || self.status == 304 { return Ok(self); }
+        let msg = serde_json::from_slice::<Value>(&self.body).ok()
+            .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(String::from))
+            .unwrap_or_else(|| String::from_utf8_lossy(&self.body).trim().chars().take(300).collect());
+        anyhow::bail!("Docker {}: {}", self.status, msg)
+    }
+}
+
+fn find(h: &[u8], pat: &[u8]) -> Option<usize> {
+    h.windows(pat.len()).position(|w| w == pat)
+}
+
+/// Decodes a chunked body. `Ok(None)` = more bytes needed.
+fn dechunk(mut b: &[u8]) -> anyhow::Result<Option<Vec<u8>>> {
+    let mut out = vec![];
+    loop {
+        let Some(e) = find(b, b"\r\n") else { return Ok(None) };
+        let line = std::str::from_utf8(&b[..e])?;
+        let size = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16)
+            .map_err(|_| anyhow::anyhow!("bad chunk size {line:?}"))?;
+        b = &b[e + 2..];
+        if size == 0 { return Ok(Some(out)); }
+        if b.len() < size + 2 { return Ok(None); }
+        out.extend_from_slice(&b[..size]);
+        if out.len() > MAX_BODY { anyhow::bail!("response too large"); }
+        b = &b[size + 2..];
+    }
+}
+
+/// Parses a raw HTTP response. `Ok(None)` = incomplete (keep reading) unless `eof`.
+pub fn parse_response(buf: &[u8], eof: bool) -> anyhow::Result<Option<Resp>> {
+    let Some(he) = find(buf, b"\r\n\r\n") else {
+        if eof { anyhow::bail!("the engine closed the connection without an answer"); }
+        return Ok(None);
+    };
+    let head = String::from_utf8_lossy(&buf[..he]).to_string();
+    let mut lines = head.split("\r\n");
+    let status: u16 = lines.next().and_then(|l| l.split_whitespace().nth(1)).and_then(|s| s.parse().ok())
+        .ok_or_else(|| anyhow::anyhow!("not an HTTP answer"))?;
+    let mut len = None;
+    let mut chunked = false;
+    for l in lines {
+        if let Some((k, v)) = l.split_once(':') {
+            let k = k.trim().to_ascii_lowercase();
+            if k == "content-length" { len = v.trim().parse::<usize>().ok(); }
+            if k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked") { chunked = true; }
+        }
+    }
+    let body = &buf[he + 4..];
+    if status == 204 || status == 304 || (100..200).contains(&status) {
+        return Ok(Some(Resp { status, body: vec![] }));
+    }
+    if chunked {
+        return match dechunk(body)? {
+            Some(b) => Ok(Some(Resp { status, body: b })),
+            None if eof => anyhow::bail!("the engine closed the connection mid-answer"),
+            None => Ok(None),
+        };
+    }
+    if let Some(n) = len {
+        if body.len() >= n { return Ok(Some(Resp { status, body: body[..n].to_vec() })); }
+        if eof { anyhow::bail!("the engine closed the connection mid-answer"); }
+        return Ok(None);
+    }
+    if eof { Ok(Some(Resp { status, body: body.to_vec() })) } else { Ok(None) }
+}
+
+fn read_answer(r: &mut dyn Read) -> anyhow::Result<Resp> {
+    let mut buf = Vec::with_capacity(8192);
+    let mut chunk = [0u8; 65536];
+    loop {
+        let n = match r.read(&mut chunk) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => 0,
+            Err(e) => return Err(e.into()),
+        };
+        if n == 0 {
+            return parse_response(&buf, true)?.ok_or_else(|| anyhow::anyhow!("empty answer"));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.len() > MAX_BODY + 65536 { anyhow::bail!("response too large"); }
+        if let Some(r) = parse_response(&buf, false)? { return Ok(r); }
+    }
+}
+
+const BRIDGE: &str = "import socket,sys;s=socket.socket(socket.AF_UNIX);s.connect('/var/run/docker.sock');s.sendall(sys.stdin.buffer.read());[(sys.stdout.buffer.write(b),sys.stdout.buffer.flush()) for b in iter(lambda:s.recv(65536),b'')]";
+
+fn hidden(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+
+fn roundtrip_blocking(ep: &Endpoint, req: &[u8], timeout: Duration) -> anyhow::Result<Resp> {
+    match ep {
+        Endpoint::Tcp(a) => {
+            use std::net::ToSocketAddrs;
+            let addr = a.to_socket_addrs()?.next().ok_or_else(|| anyhow::anyhow!("bad address {a}"))?;
+            let mut s = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(1500))?;
+            s.set_read_timeout(Some(timeout))?;
+            s.write_all(req)?;
+            read_answer(&mut s)
+        }
+        Endpoint::Pipe(n) => {
+            let path = format!(r"\\.\pipe\{n}");
+            let mut tries = 0;
+            let mut f = loop {
+                match std::fs::OpenOptions::new().read(true).write(true).open(&path) {
+                    Ok(f) => break f,
+                    // ERROR_PIPE_BUSY: every instance is in use, try again shortly.
+                    Err(e) if e.raw_os_error() == Some(231) && tries < 20 => { tries += 1; std::thread::sleep(Duration::from_millis(100)); }
+                    Err(e) => return Err(anyhow::anyhow!("pipe {n}: {e}")),
+                }
+            };
+            f.write_all(req)?;
+            read_answer(&mut f)
+        }
+        Endpoint::Wsl(d) => {
+            let mut c = Command::new("wsl.exe");
+            c.args(["-d", d, "-u", "root", "-e", "python3", "-u", "-c", BRIDGE])
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            let mut child = hidden(&mut c).spawn().map_err(|e| anyhow::anyhow!("wsl.exe: {e}"))?;
+            {
+                let mut i = child.stdin.take().unwrap();
+                i.write_all(req)?;
+            } // stdin closed: the bridge sends and starts relaying
+            let mut out = child.stdout.take().unwrap();
+            let r = read_answer(&mut out);
+            let _ = child.kill();
+            let o = child.wait_with_output().ok();
+            match r {
+                Ok(r) => Ok(r),
+                Err(e) => {
+                    let err = o.map(|o| String::from_utf8_lossy(&o.stderr).to_string()).unwrap_or_default();
+                    if err.contains("No such file") || err.contains("ConnectionRefused") || err.contains("FileNotFoundError") {
+                        anyhow::bail!("dockerd is not running in {d}");
+                    }
+                    if err.contains("python3") && err.contains("not found") { anyhow::bail!("python3 is missing in {d}"); }
+                    let tail: String = err.lines().last().unwrap_or("").chars().take(200).collect();
+                    anyhow::bail!("{e}{}", if tail.is_empty() { String::new() } else { format!(" ({tail})") })
+                }
+            }
+        }
+    }
+}
+
+/// One request with a hard deadline: a hung engine never hangs the app.
+pub fn request(ep: &Endpoint, method: &str, path: &str, body: Option<&Value>, timeout: Duration) -> anyhow::Result<Resp> {
+    let data = body.map(|b| b.to_string()).unwrap_or_default();
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: docker\r\nUser-Agent: wagon-r\r\nConnection: close\r\n");
+    if body.is_some() { req += "Content-Type: application/json\r\n"; }
+    if body.is_some() || method == "POST" { req += &format!("Content-Length: {}\r\n", data.len()); }
+    req += "\r\n";
+    req += &data;
+    let (tx, rx) = mpsc::channel();
+    let ep2 = ep.clone();
+    std::thread::spawn(move || { let _ = tx.send(roundtrip_blocking(&ep2, req.as_bytes(), timeout)); });
+    match rx.recv_timeout(timeout + Duration::from_secs(1)) {
+        Ok(r) => r,
+        Err(_) => anyhow::bail!("the engine did not answer within {}s", timeout.as_secs()),
+    }
+}
+
+fn get(ep: &Endpoint, path: &str) -> anyhow::Result<Value> {
+    request(ep, "GET", path, None, Duration::from_secs(8))?.ok()?.json()
+}
+
+// ---------------------------------------------------------------- helpers
+
+pub fn pct(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// Container ids/names, image ids (sha256:…), volume and network names.
+pub fn valid_ref(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 200 && !s.starts_with(['-', '.']) && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c))
+}
+
+fn need(s: &str) -> anyhow::Result<()> {
+    if valid_ref(s) { Ok(()) } else { anyhow::bail!("invalid name {s:?}") }
+}
+
+/// Splits Docker's log stream into lines. Without a TTY every frame has an 8-byte
+/// header (stream, 0, 0, 0, size u32 BE); with a TTY the body is plain text.
+pub fn demux(body: &[u8]) -> Vec<(bool, String)> {
+    let framed = body.len() >= 8 && body[0] <= 2 && body[1..4] == [0, 0, 0];
+    let mut out: Vec<(bool, String)> = vec![];
+    let mut push = |err: bool, bytes: &[u8]| {
+        for l in String::from_utf8_lossy(bytes).split_inclusive('\n') {
+            out.push((err, l.trim_end_matches(['\n', '\r']).to_string()));
+        }
+    };
+    if !framed { push(false, body); return out; }
+    let mut i = 0;
+    while i + 8 <= body.len() {
+        let err = body[i] == 2;
+        let n = u32::from_be_bytes([body[i + 4], body[i + 5], body[i + 6], body[i + 7]]) as usize;
+        let end = (i + 8 + n).min(body.len());
+        push(err, &body[i + 8..end]);
+        i = end;
+    }
+    out
+}
+
+// ---------------------------------------------------------------- model
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct Engine {
+    pub endpoint: String,
+    pub version: String,
+    pub api: String,
+    pub os: String,
+    pub kernel: String,
+    pub cpus: u64,
+    pub mem: u64,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct Ctr {
+    pub id: String,
+    pub name: String,
+    pub image: String,
+    pub state: String,
+    pub status: String,
+    pub project: String,
+    pub service: String,
+    pub ports: Vec<String>,
+    /// First published TCP port on the host, for "open in browser".
+    pub web_port: Option<u16>,
+    pub created: i64,
+    pub volumes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct Img {
+    pub id: String,
+    pub tags: Vec<String>,
+    pub size: u64,
+    pub created: i64,
+    pub used_by: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct Vol {
+    pub name: String,
+    pub driver: String,
+    pub project: String,
+    pub used_by: Vec<String>,
+    pub created: String,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct Net {
+    pub id: String,
+    pub name: String,
+    pub driver: String,
+    pub scope: String,
+    pub project: String,
+    pub builtin: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct Overview {
+    pub engine: Engine,
+    pub containers: Vec<Ctr>,
+    pub images: Vec<Img>,
+    pub volumes: Vec<Vol>,
+    pub networks: Vec<Net>,
+}
+
+fn s(v: &Value, k: &str) -> String { v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string() }
+fn label(v: &Value, k: &str) -> String { v.get("Labels").and_then(|l| l.get(k)).and_then(|x| x.as_str()).unwrap_or("").to_string() }
+
+pub fn parse_containers(v: &Value) -> Vec<Ctr> {
+    let mut out: Vec<Ctr> = v.as_array().into_iter().flatten().map(|c| {
+        let mut ports: Vec<String> = vec![];
+        let mut web_port = None;
+        for p in c.get("Ports").and_then(|p| p.as_array()).into_iter().flatten() {
+            let priv_ = p.get("PrivatePort").and_then(|x| x.as_u64()).unwrap_or(0);
+            let typ = p.get("Type").and_then(|x| x.as_str()).unwrap_or("tcp");
+            match p.get("PublicPort").and_then(|x| x.as_u64()) {
+                Some(pub_) => {
+                    let txt = format!("{pub_}→{priv_}{}", if typ == "tcp" { String::new() } else { format!("/{typ}") });
+                    if !ports.contains(&txt) { ports.push(txt); }
+                    if typ == "tcp" && web_port.is_none() { web_port = Some(pub_ as u16); }
+                }
+                None => { let t = format!("{priv_}/{typ}"); if !ports.contains(&t) { ports.push(t); } }
+            }
+        }
+        let name = c.get("Names").and_then(|n| n.as_array()).and_then(|n| n.first()).and_then(|n| n.as_str()).unwrap_or("").trim_start_matches('/').to_string();
+        let volumes = c.get("Mounts").and_then(|m| m.as_array()).into_iter().flatten()
+            .filter(|m| m.get("Type").and_then(|t| t.as_str()) == Some("volume")).map(|m| s(m, "Name")).collect();
+        Ctr {
+            id: s(c, "Id"), name, image: s(c, "Image"), state: s(c, "State"), status: s(c, "Status"),
+            project: label(c, "com.docker.compose.project"), service: label(c, "com.docker.compose.service"),
+            ports, web_port, created: c.get("Created").and_then(|x| x.as_i64()).unwrap_or(0), volumes,
+        }
+    }).collect();
+    out.sort_by(|a, b| (a.project.is_empty(), &a.project, &a.service, &a.name).cmp(&(b.project.is_empty(), &b.project, &b.service, &b.name)));
+    out
+}
+
+pub fn parse_images(v: &Value, ctrs: &[Ctr]) -> Vec<Img> {
+    let mut out: Vec<Img> = v.as_array().into_iter().flatten().map(|i| {
+        let tags: Vec<String> = i.get("RepoTags").and_then(|t| t.as_array()).into_iter().flatten()
+            .filter_map(|t| t.as_str()).filter(|t| *t != "<none>:<none>").map(String::from).collect();
+        let id = s(i, "Id");
+        let used_by = ctrs.iter().filter(|c| tags.iter().any(|t| *t == c.image || t.strip_suffix(":latest") == Some(c.image.as_str())) || c.image == id).count();
+        Img { size: i.get("Size").and_then(|x| x.as_u64()).unwrap_or(0), created: i.get("Created").and_then(|x| x.as_i64()).unwrap_or(0), id, tags, used_by }
+    }).collect();
+    out.sort_by(|a, b| b.created.cmp(&a.created));
+    out
+}
+
+pub fn parse_volumes(v: &Value, ctrs: &[Ctr]) -> Vec<Vol> {
+    let mut out: Vec<Vol> = v.get("Volumes").and_then(|x| x.as_array()).into_iter().flatten().map(|x| {
+        let name = s(x, "Name");
+        Vol {
+            used_by: ctrs.iter().filter(|c| c.volumes.contains(&name)).map(|c| c.name.clone()).collect(),
+            driver: s(x, "Driver"), project: label(x, "com.docker.compose.project"), created: s(x, "CreatedAt"), name,
+        }
+    }).collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+pub fn parse_networks(v: &Value) -> Vec<Net> {
+    let mut out: Vec<Net> = v.as_array().into_iter().flatten().map(|n| {
+        let name = s(n, "Name");
+        Net { builtin: ["bridge", "host", "none"].contains(&name.as_str()), id: s(n, "Id"), driver: s(n, "Driver"), scope: s(n, "Scope"), project: label(n, "com.docker.compose.project"), name }
+    }).collect();
+    out.sort_by(|a, b| (!a.builtin, &a.name).cmp(&(!b.builtin, &b.name)));
+    out
+}
+
+// ---------------------------------------------------------------- API
+
+pub fn ping(ep: &Endpoint, timeout: Duration) -> bool {
+    request(ep, "GET", "/_ping", None, timeout).map(|r| r.status == 200).unwrap_or(false)
+}
+
+/// Engine to use: the saved one, or the first that answers (never wakes a WSL distro).
+pub fn resolve(saved: &str) -> anyhow::Result<Endpoint> {
+    let saved = saved.trim();
+    if !saved.is_empty() && saved != "auto" {
+        return Endpoint::parse(saved).ok_or_else(|| anyhow::anyhow!("invalid Docker endpoint {saved:?}"));
+    }
+    for c in ["npipe:docker_engine", "npipe:kiri", "npipe:dockerDesktopLinuxEngine", "tcp://127.0.0.1:2375"] {
+        let ep = Endpoint::parse(c).unwrap();
+        let fast = match &ep { Endpoint::Pipe(n) => std::path::Path::new(&format!(r"\\.\pipe\{n}")).exists(), _ => true };
+        if fast && ping(&ep, Duration::from_millis(1500)) { return Ok(ep); }
+    }
+    anyhow::bail!("no-engine")
+}
+
+pub fn engine(ep: &Endpoint) -> anyhow::Result<Engine> {
+    let v = get(ep, "/version")?;
+    let i = get(ep, "/info").unwrap_or(Value::Null);
+    Ok(Engine {
+        endpoint: ep.label(), version: s(&v, "Version"), api: s(&v, "ApiVersion"),
+        os: s(&i, "OperatingSystem"), kernel: s(&v, "KernelVersion"),
+        cpus: i.get("NCPU").and_then(|x| x.as_u64()).unwrap_or(0), mem: i.get("MemTotal").and_then(|x| x.as_u64()).unwrap_or(0),
+        name: s(&i, "Name"),
+    })
+}
+
+pub fn overview(ep: &Endpoint) -> anyhow::Result<Overview> {
+    let engine = engine(ep)?;
+    let containers = parse_containers(&get(ep, "/containers/json?all=1")?);
+    let images = parse_images(&get(ep, "/images/json")?, &containers);
+    let volumes = parse_volumes(&get(ep, "/volumes")?, &containers);
+    let networks = parse_networks(&get(ep, "/networks")?);
+    Ok(Overview { engine, containers, images, volumes, networks })
+}
+
+pub fn container_action(ep: &Endpoint, id: &str, action: &str) -> anyhow::Result<()> {
+    need(id)?;
+    let (m, p) = match action {
+        "start" | "stop" | "restart" | "pause" | "unpause" | "kill" => ("POST", format!("/containers/{id}/{action}")),
+        // Volumes are kept: only the container goes.
+        "remove" => ("DELETE", format!("/containers/{id}?force=true")),
+        _ => anyhow::bail!("unknown action {action}"),
+    };
+    request(ep, m, &p, None, Duration::from_secs(40))?.ok()?;
+    Ok(())
+}
+
+/// Start/stop/restart/remove every container of a compose project (by label).
+pub fn project_action(ep: &Endpoint, project: &str, action: &str) -> anyhow::Result<usize> {
+    if project.is_empty() || project.len() > 120 { anyhow::bail!("invalid project"); }
+    let filter = serde_json::json!({ "label": [format!("com.docker.compose.project={project}")] }).to_string();
+    let list = parse_containers(&get(ep, &format!("/containers/json?all=1&filters={}", pct(&filter)))?);
+    let mut n = 0;
+    let mut errs = vec![];
+    for c in &list {
+        let skip = match action { "start" => c.state == "running", "stop" => c.state != "running" && c.state != "paused", _ => false };
+        if skip { continue; }
+        match container_action(ep, &c.id, action) { Ok(()) => n += 1, Err(e) => errs.push(format!("{}: {e}", c.name)) }
+    }
+    if !errs.is_empty() { anyhow::bail!("{}", errs.join("; ")); }
+    Ok(n)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LogLine { pub err: bool, pub text: String }
+
+pub fn logs(ep: &Endpoint, id: &str, tail: u32) -> anyhow::Result<Vec<LogLine>> {
+    need(id)?;
+    let r = request(ep, "GET", &format!("/containers/{id}/logs?stdout=1&stderr=1&timestamps=1&tail={}", tail.clamp(10, 5000)), None, Duration::from_secs(15))?.ok()?;
+    Ok(demux(&r.body).into_iter().filter(|(_, t)| !t.is_empty()).map(|(err, text)| LogLine { err, text }).collect())
+}
+
+pub fn inspect(ep: &Endpoint, id: &str) -> anyhow::Result<Value> {
+    need(id)?;
+    get(ep, &format!("/containers/{id}/json"))
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct Stats { pub cpu: f64, pub mem: u64, pub mem_limit: u64, pub net_rx: u64, pub net_tx: u64, pub blk_read: u64, pub blk_write: u64, pub pids: u64 }
+
+pub fn parse_stats(v: &Value) -> Stats {
+    let n = |p: &str| v.pointer(p).and_then(|x| x.as_u64()).unwrap_or(0);
+    let cpu_d = n("/cpu_stats/cpu_usage/total_usage") as f64 - n("/precpu_stats/cpu_usage/total_usage") as f64;
+    let sys_d = n("/cpu_stats/system_cpu_usage") as f64 - n("/precpu_stats/system_cpu_usage") as f64;
+    let ncpu = v.pointer("/cpu_stats/online_cpus").and_then(|x| x.as_u64()).filter(|x| *x > 0)
+        .or_else(|| v.pointer("/cpu_stats/cpu_usage/percpu_usage").and_then(|x| x.as_array()).map(|a| a.len() as u64)).unwrap_or(1);
+    let cpu = if cpu_d > 0.0 && sys_d > 0.0 { cpu_d / sys_d * ncpu as f64 * 100.0 } else { 0.0 };
+    // Same as `docker stats`: page cache is not counted as used memory.
+    let cache = v.pointer("/memory_stats/stats/inactive_file").or_else(|| v.pointer("/memory_stats/stats/cache")).and_then(|x| x.as_u64()).unwrap_or(0);
+    let (mut rx, mut tx) = (0, 0);
+    if let Some(m) = v.get("networks").and_then(|x| x.as_object()) {
+        for i in m.values() { rx += i.get("rx_bytes").and_then(|x| x.as_u64()).unwrap_or(0); tx += i.get("tx_bytes").and_then(|x| x.as_u64()).unwrap_or(0); }
+    }
+    let (mut br, mut bw) = (0, 0);
+    for e in v.pointer("/blkio_stats/io_service_bytes_recursive").and_then(|x| x.as_array()).into_iter().flatten() {
+        let val = e.get("value").and_then(|x| x.as_u64()).unwrap_or(0);
+        match e.get("op").and_then(|x| x.as_str()).unwrap_or("").to_ascii_lowercase().as_str() { "read" => br += val, "write" => bw += val, _ => {} }
+    }
+    Stats { cpu: (cpu * 10.0).round() / 10.0, mem: n("/memory_stats/usage").saturating_sub(cache), mem_limit: n("/memory_stats/limit"), net_rx: rx, net_tx: tx, blk_read: br, blk_write: bw, pids: n("/pids_stats/current") }
+}
+
+pub fn stats(ep: &Endpoint, id: &str) -> anyhow::Result<Stats> {
+    need(id)?;
+    Ok(parse_stats(&request(ep, "GET", &format!("/containers/{id}/stats?stream=false"), None, Duration::from_secs(12))?.ok()?.json()?))
+}
+
+pub fn remove(ep: &Endpoint, what: &str, name: &str) -> anyhow::Result<()> {
+    need(name)?;
+    let p = match what { "image" => format!("/images/{name}"), "volume" => format!("/volumes/{name}"), "network" => format!("/networks/{name}"), _ => anyhow::bail!("unknown kind {what}") };
+    request(ep, "DELETE", &p, None, Duration::from_secs(60))?.ok()?;
+    Ok(())
+}
+
+/// Removes stopped containers / dangling images / unused volumes / unused networks.
+pub fn prune(ep: &Endpoint, what: &str) -> anyhow::Result<u64> {
+    let p = match what {
+        "containers" => "/containers/prune",
+        "images" => "/images/prune",
+        "volumes" => "/volumes/prune",
+        "networks" => "/networks/prune",
+        _ => anyhow::bail!("unknown kind {what}"),
+    };
+    let v = request(ep, "POST", p, None, Duration::from_secs(300))?.ok()?.json()?;
+    Ok(v.get("SpaceReclaimed").and_then(|x| x.as_u64()).unwrap_or(0))
+}
+
+// ---------------------------------------------------------------- WSL engine
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct Distro { pub name: String, pub running: bool, pub version: u8 }
+
+fn wide(b: &[u8]) -> String {
+    if b.len() >= 2 && b.iter().skip(1).step_by(2).take(8).all(|x| *x == 0) {
+        let u: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        String::from_utf16_lossy(&u)
+    } else {
+        String::from_utf8_lossy(b).to_string()
+    }
+}
+
+/// Parses `wsl -l -v` (UTF-16 on Windows). Does not start any distro.
+pub fn parse_wsl_list(txt: &str) -> Vec<Distro> {
+    txt.lines().skip(1).filter_map(|l| {
+        let l = l.trim_start_matches('*').trim().replace('\u{feff}', "");
+        let parts: Vec<&str> = l.split_whitespace().collect();
+        if parts.len() < 3 { return None; }
+        let version: u8 = parts[parts.len() - 1].parse().ok()?;
+        let state = parts[parts.len() - 2];
+        let name = parts[..parts.len() - 2].join(" ");
+        Some(Distro { running: state.eq_ignore_ascii_case("Running"), version, name })
+    }).filter(|d| !d.name.starts_with("docker-desktop")).collect()
+}
+
+pub fn wsl_distros() -> Vec<Distro> {
+    let mut c = Command::new("wsl.exe");
+    c.args(["-l", "-v"]);
+    hidden(&mut c).output().map(|o| parse_wsl_list(&wide(&o.stdout))).unwrap_or_default()
+}
+
+fn wsl_sh(distro: &str, script: &str, secs: u64) -> anyhow::Result<String> {
+    if Endpoint::parse(&format!("wsl:{distro}")).is_none() { anyhow::bail!("invalid distro"); }
+    let mut c = Command::new("wsl.exe");
+    c.args(["-d", distro, "-u", "root", "-e", "sh", "-c", script]).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let child = hidden(&mut c).spawn()?;
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || { let _ = tx.send(child.wait_with_output()); });
+    let o = rx.recv_timeout(Duration::from_secs(secs)).map_err(|_| anyhow::anyhow!("WSL did not answer within {secs}s"))??;
+    let out = format!("{}{}", wide(&o.stdout), wide(&o.stderr));
+    if !o.status.success() { anyhow::bail!("{}", out.trim()); }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct WslCheck { pub distro: String, pub dockerd: bool, pub python3: bool, pub systemd: bool, pub running: bool }
+
+/// Starts the distro (that is the point of the click) and reports what it has.
+pub fn wsl_check(distro: &str) -> anyhow::Result<WslCheck> {
+    let o = wsl_sh(distro, "command -v dockerd >/dev/null && echo DOCKERD; command -v python3 >/dev/null && echo PY; [ \"$(ps -p 1 -o comm= 2>/dev/null)\" = systemd ] && echo SYSTEMD; [ -S /var/run/docker.sock ] && echo SOCK", 60)?;
+    Ok(WslCheck { distro: distro.into(), dockerd: o.contains("DOCKERD"), python3: o.contains("PY"), systemd: o.contains("SYSTEMD"), running: o.contains("SOCK") && ping(&Endpoint::Wsl(distro.into()), Duration::from_secs(5)) })
+}
+
+pub fn wsl_engine(distro: &str, start: bool) -> anyhow::Result<()> {
+    let script = if start {
+        "if [ \"$(ps -p 1 -o comm=)\" = systemd ]; then systemctl start docker; else service docker start; fi"
+    } else {
+        "if [ \"$(ps -p 1 -o comm=)\" = systemd ]; then systemctl stop docker docker.socket; else service docker stop; fi"
+    };
+    wsl_sh(distro, script, 90)?;
+    if start {
+        let ep = Endpoint::Wsl(distro.into());
+        for _ in 0..20 { if ping(&ep, Duration::from_secs(3)) { return Ok(()); } std::thread::sleep(Duration::from_millis(500)); }
+        anyhow::bail!("dockerd did not come up in {distro}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    fn serve(parts: Vec<Vec<u8>>) -> Endpoint {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut b = [0u8; 4096];
+            let _ = s.read(&mut b);
+            for p in parts { s.write_all(&p).unwrap(); s.flush().unwrap(); std::thread::sleep(Duration::from_millis(20)); }
+        });
+        Endpoint::Tcp(format!("127.0.0.1:{port}"))
+    }
+
+    #[test]
+    fn endpoints() {
+        assert_eq!(Endpoint::parse("npipe:////./pipe/docker_engine"), Some(Endpoint::Pipe("docker_engine".into())));
+        assert_eq!(Endpoint::parse(r"\\.\pipe\kiri"), Some(Endpoint::Pipe("kiri".into())));
+        assert_eq!(Endpoint::parse("tcp://127.0.0.1:2375"), Some(Endpoint::Tcp("127.0.0.1:2375".into())));
+        assert_eq!(Endpoint::parse("wsl:Ubuntu-22.04"), Some(Endpoint::Wsl("Ubuntu-22.04".into())));
+        assert_eq!(Endpoint::parse("wsl:Ubuntu; rm -rf /"), None);
+        assert_eq!(Endpoint::parse("tcp://x:notaport"), None);
+    }
+
+    #[test]
+    fn chunked_fragmented_over_tcp() {
+        let ep = serve(vec![
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n".to_vec(),
+            b"5\r\n[{\"Id\r\n".to_vec(),
+            b"9\r\n\":\"abc\"}]\r\n0\r\n\r\n".to_vec(),
+        ]);
+        let v = request(&ep, "GET", "/containers/json", None, Duration::from_secs(3)).unwrap().json().unwrap();
+        assert_eq!(v[0]["Id"], "abc");
+    }
+
+    #[test]
+    fn content_length_and_204_and_error() {
+        let ep = serve(vec![b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK".to_vec()]);
+        assert_eq!(request(&ep, "GET", "/_ping", None, Duration::from_secs(3)).unwrap().body, b"OK");
+        let ep = serve(vec![b"HTTP/1.1 204 No Content\r\n\r\n".to_vec()]);
+        assert_eq!(request(&ep, "POST", "/containers/x/start", None, Duration::from_secs(3)).unwrap().status, 204);
+        let ep = serve(vec![b"HTTP/1.1 409 Conflict\r\nContent-Length: 27\r\n\r\n{\"message\":\"image in use\"}\n".to_vec()]);
+        let e = request(&ep, "DELETE", "/images/x", None, Duration::from_secs(3)).unwrap().ok().unwrap_err().to_string();
+        assert!(e.contains("409") && e.contains("image in use"), "{e}");
+    }
+
+    #[test]
+    fn hung_engine_times_out() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || { let _keep = l.accept(); std::thread::sleep(Duration::from_secs(10)); });
+        let t = std::time::Instant::now();
+        assert!(request(&Endpoint::Tcp(format!("127.0.0.1:{port}")), "GET", "/_ping", None, Duration::from_secs(1)).is_err());
+        assert!(t.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn log_frames() {
+        let mut b = vec![1, 0, 0, 0, 0, 0, 0, 6];
+        b.extend_from_slice(b"hello\n");
+        b.extend_from_slice(&[2, 0, 0, 0, 0, 0, 0, 9]);
+        b.extend_from_slice(b"oops\nbad\n");
+        let l = demux(&b);
+        assert_eq!(l, vec![(false, "hello".into()), (true, "oops".into()), (true, "bad".into())]);
+        assert_eq!(demux(b"tty line\r\nsecond\n"), vec![(false, "tty line".into()), (false, "second".into())]);
+    }
+
+    #[test]
+    fn compose_grouping_and_usage() {
+        let v: Value = serde_json::from_str(r#"[
+          {"Id":"1","Names":["/shop-api-1"],"Image":"node:22-alpine","State":"running","Status":"Up 2 hours",
+           "Labels":{"com.docker.compose.project":"shop","com.docker.compose.service":"api"},
+           "Ports":[{"PrivatePort":3000,"PublicPort":3000,"Type":"tcp"},{"PrivatePort":3000,"PublicPort":3000,"Type":"tcp","IP":"::"}],
+           "Mounts":[{"Type":"volume","Name":"shop_data"}],"Created":10},
+          {"Id":"2","Names":["/lonely"],"Image":"redis:7","State":"exited","Status":"Exited (0)","Labels":{},"Ports":[{"PrivatePort":6379,"Type":"tcp"}],"Created":5},
+          {"Id":"3","Names":["/blog-db-1"],"Image":"mysql:8.4","State":"running","Status":"Up","Labels":{"com.docker.compose.project":"blog","com.docker.compose.service":"db"},"Ports":[],"Created":7}
+        ]"#).unwrap();
+        let c = parse_containers(&v);
+        assert_eq!(c.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["blog-db-1", "shop-api-1", "lonely"]);
+        assert_eq!(c[1].ports, vec!["3000→3000"]);
+        assert_eq!(c[1].web_port, Some(3000));
+        assert_eq!(c[2].ports, vec!["6379/tcp"]);
+        let imgs = parse_images(&serde_json::json!([{"Id":"sha256:a","RepoTags":["node:22-alpine"],"Size":5,"Created":1},{"Id":"sha256:b","RepoTags":["<none>:<none>"],"Size":1,"Created":2}]), &c);
+        assert_eq!(imgs[1].used_by, 1);
+        assert!(imgs[0].tags.is_empty());
+        let vols = parse_volumes(&serde_json::json!({"Volumes":[{"Name":"shop_data","Driver":"local"},{"Name":"old","Driver":"local"}]}), &c);
+        assert_eq!(vols[1].used_by, vec!["shop-api-1"]);
+        assert!(vols[0].used_by.is_empty());
+    }
+
+    #[test]
+    fn stats_math() {
+        let v = serde_json::json!({
+          "cpu_stats":{"cpu_usage":{"total_usage":2000},"system_cpu_usage":20000,"online_cpus":4},
+          "precpu_stats":{"cpu_usage":{"total_usage":1000},"system_cpu_usage":10000},
+          "memory_stats":{"usage":1000,"limit":4000,"stats":{"inactive_file":200}},
+          "networks":{"eth0":{"rx_bytes":5,"tx_bytes":7}},
+          "blkio_stats":{"io_service_bytes_recursive":[{"op":"read","value":3},{"op":"Write","value":4}]},
+          "pids_stats":{"current":9}});
+        let s = parse_stats(&v);
+        assert_eq!((s.cpu, s.mem, s.net_rx, s.blk_write, s.pids), (40.0, 800, 5, 4, 9));
+    }
+
+    #[test]
+    fn wsl_list_utf16() {
+        let txt = "  NAME              STATE           VERSION\r\n* Ubuntu            Stopped         2\r\n  docker-desktop    Stopped         2\r\n  Debian            Running         2\r\n";
+        let u: Vec<u8> = txt.encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
+        let d = parse_wsl_list(&wide(&u));
+        assert_eq!(d.len(), 2);
+        assert_eq!((d[0].name.as_str(), d[0].running, d[1].name.as_str(), d[1].running), ("Ubuntu", false, "Debian", true));
+    }
+
+    #[test]
+    fn refs_and_pct() {
+        assert!(valid_ref("sha256:abc") && valid_ref("shop_data") && !valid_ref("../x") && !valid_ref("a/b") && !valid_ref("-rf"));
+        assert_eq!(pct("{\"a\":[\"x=y\"]}"), "%7B%22a%22%3A%5B%22x%3Dy%22%5D%7D");
+    }
+
+    /// Needs a running engine: cargo test --lib docker::tests::live -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn live() {
+        let ep = std::env::var("WAGONR_DOCKER").ok().and_then(|s| Endpoint::parse(&s)).unwrap_or_else(|| resolve("").unwrap());
+        let o = overview(&ep).unwrap();
+        println!("{} {} containers={} images={} volumes={} networks={}", o.engine.endpoint, o.engine.version, o.containers.len(), o.images.len(), o.volumes.len(), o.networks.len());
+    }
+}

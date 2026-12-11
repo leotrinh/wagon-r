@@ -4,6 +4,7 @@ pub mod autostart;
 pub mod config;
 pub mod dbimport;
 pub mod discovery;
+pub mod docker;
 pub mod downloader;
 pub mod logs;
 pub mod rt;
@@ -137,13 +138,130 @@ async fn set_version(app: tauri::AppHandle, name: String, version: String) -> R<
     .map_err(e)?
 }
 
+// ---------------------------------------------------------------- Docker workspace
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> anyhow::Result<T> + Send + 'static) -> R<T> {
+    tauri::async_runtime::spawn_blocking(f).await.map_err(e)?.map_err(e)
+}
+
+fn docker_ep(app: &tauri::AppHandle) -> anyhow::Result<docker::Endpoint> {
+    let saved = app.state::<App>().settings.lock().unwrap().docker_endpoint.clone();
+    docker::resolve(&saved)
+}
+
+#[derive(Serialize)]
+struct DockerState {
+    /// Saved setting ("" = automatic).
+    setting: String,
+    overview: Option<docker::Overview>,
+    error: Option<String>,
+    /// WSL distros (only listed, never started) for "start an engine".
+    distros: Vec<docker::Distro>,
+}
+
+#[tauri::command]
+async fn docker_overview(app: tauri::AppHandle) -> R<DockerState> {
+    blocking(move || {
+        let setting = app.state::<App>().settings.lock().unwrap().docker_endpoint.clone();
+        let r = docker_ep(&app).and_then(|ep| docker::overview(&ep));
+        Ok(match r {
+            Ok(o) => DockerState { setting, overview: Some(o), error: None, distros: vec![] },
+            Err(err) => DockerState { setting, overview: None, error: Some(format!("{err:#}")), distros: docker::wsl_distros() },
+        })
+    }).await
+}
+
+#[tauri::command]
+async fn docker_action(app: tauri::AppHandle, id: String, action: String) -> R<()> {
+    blocking(move || docker::container_action(&docker_ep(&app)?, &id, &action)).await
+}
+
+#[tauri::command]
+async fn docker_project(app: tauri::AppHandle, project: String, action: String) -> R<usize> {
+    blocking(move || docker::project_action(&docker_ep(&app)?, &project, &action)).await
+}
+
+#[tauri::command]
+async fn docker_logs(app: tauri::AppHandle, id: String, tail: u32) -> R<Vec<docker::LogLine>> {
+    blocking(move || docker::logs(&docker_ep(&app)?, &id, tail)).await
+}
+
+#[tauri::command]
+async fn docker_inspect(app: tauri::AppHandle, id: String) -> R<serde_json::Value> {
+    blocking(move || docker::inspect(&docker_ep(&app)?, &id)).await
+}
+
+#[tauri::command]
+async fn docker_stats(app: tauri::AppHandle, id: String) -> R<docker::Stats> {
+    blocking(move || docker::stats(&docker_ep(&app)?, &id)).await
+}
+
+#[tauri::command]
+async fn docker_remove(app: tauri::AppHandle, what: String, name: String) -> R<()> {
+    blocking(move || docker::remove(&docker_ep(&app)?, &what, &name)).await
+}
+
+#[tauri::command]
+async fn docker_prune(app: tauri::AppHandle, what: String) -> R<u64> {
+    blocking(move || docker::prune(&docker_ep(&app)?, &what)).await
+}
+
+#[tauri::command]
+async fn docker_wsl_check(distro: String) -> R<docker::WslCheck> {
+    blocking(move || docker::wsl_check(&distro)).await
+}
+
+/// Starts/stops dockerd inside a WSL distro; a successful start makes it the engine.
+#[tauri::command]
+async fn docker_wsl_engine(app: tauri::AppHandle, distro: String, start: bool) -> R<()> {
+    blocking(move || {
+        docker::wsl_engine(&distro, start)?;
+        if start {
+            let st = app.state::<App>();
+            let mut s = st.settings.lock().unwrap();
+            s.docker_endpoint = format!("wsl:{distro}");
+            s.save()?;
+        }
+        Ok(())
+    }).await
+}
+
+/// Turns a workspace module on/off; at least one known module stays on.
+#[tauri::command]
+fn set_module(app: State<App>, id: String, on: bool) -> R<Vec<String>> {
+    if !config::MODULES.contains(&id.as_str()) { return Err(format!("unknown module {id}")); }
+    let mut s = app.settings.lock().unwrap();
+    let mut m = s.modules.clone();
+    m.retain(|x| x != &id);
+    if on { m.push(id.clone()); }
+    if !m.iter().any(|x| config::MODULES.contains(&x.as_str())) { return Err("at-least-one".into()); }
+    s.modules = m.clone();
+    s.save().map_err(e)?;
+    Ok(m)
+}
+
+#[tauri::command]
+async fn docker_set_endpoint(app: tauri::AppHandle, endpoint: String) -> R<()> {
+    blocking(move || {
+        let v = endpoint.trim().to_string();
+        if !v.is_empty() && v != "auto" && docker::Endpoint::parse(&v).is_none() { anyhow::bail!("invalid endpoint {v:?}"); }
+        let st = app.state::<App>();
+        let mut s = st.settings.lock().unwrap();
+        s.docker_endpoint = if v == "auto" { String::new() } else { v };
+        s.save()
+    }).await
+}
+
 #[tauri::command]
 fn save_settings(app: State<App>, settings: Settings) -> R<()> {
     let mut cur = app.settings.lock().unwrap();
     let home = cur.home.clone();
     // the domain suffix changes only through set_tld (it rewrites vhosts, hosts and certs)
     let tld = cur.tld.clone();
-    *cur = Settings { home, tld, ..settings };
+    // modules and the Docker engine have their own commands (no stale overwrite from a form)
+    let modules = cur.modules.clone();
+    let docker_endpoint = cur.docker_endpoint.clone();
+    *cur = Settings { home, tld, modules, docker_endpoint, ..settings };
     cur.save().map_err(e)
 }
 
@@ -885,9 +1003,13 @@ pub fn run() {
     let (home, source) = config::resolve_home();
     let settings = Settings::load(&home).expect("cannot create Wagon R home");
     let minimized = std::env::args().any(|a| a == "--minimized");
-    tauri::Builder::default()
-        // one Wagon R at a time: a second launch just brings the running one to front
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
+    let mut builder = tauri::Builder::default();
+    // one Wagon R at a time: a second launch just brings the running one to front.
+    // WAGONR_SECOND_INSTANCE=1 (tests with their own WAGONR_HOME) skips it.
+    if std::env::var_os("WAGONR_SECOND_INSTANCE").is_none() {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)));
+    }
+    builder
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .manage(App { settings: Mutex::new(settings), manager: Mutex::new(services::Manager::default()), home_source: Mutex::new(source) })
@@ -895,7 +1017,8 @@ pub fn run() {
             snapshot, service, start_all, stop_all, set_version, save_settings, port_check, reload_sites,
             sync_hosts, log_list, log_tail, log_clear, catalog, download, open_path, config_test,
             install_missing, missing, ssl_status, ssl_enable, ssl_disable, autostart_get, autostart_set,
-            import_inspect, import_run, create_site, list_dbs, open_db, move_legacy, set_home, open_url, site_probe, open_terminal, open_editor, site_link, site_delete, site_aliases, set_tld, metrics, rt_state, rt_available, rt_install, rt_use, rt_remove, rt_add_path, mysql_sources, mysql_source_dbs, mysql_import, kill_pid, reset_reserved_ports, port_check_deep, stop_win_service, reveal_path, list_listeners, tunnel_status, tunnel_verify, site_share, site_unshare, php_exts, php_ext_set, php_ext_install, conf_get, conf_save
+            import_inspect, import_run, create_site, list_dbs, open_db, move_legacy, set_home, open_url, site_probe, open_terminal, open_editor, site_link, site_delete, site_aliases, set_tld, metrics, rt_state, rt_available, rt_install, rt_use, rt_remove, rt_add_path, mysql_sources, mysql_source_dbs, mysql_import, kill_pid, reset_reserved_ports, port_check_deep, stop_win_service, reveal_path, list_listeners, tunnel_status, tunnel_verify, site_share, site_unshare, php_exts, php_ext_set, php_ext_install, conf_get, conf_save,
+            docker_overview, docker_action, docker_project, docker_logs, docker_inspect, docker_stats, docker_remove, docker_prune, docker_wsl_check, docker_wsl_engine, docker_set_endpoint, set_module
         ])
         .setup(move |app| {
             build_tray(app)?;
@@ -906,7 +1029,7 @@ pub fn run() {
             std::thread::spawn(move || {
                 let st = handle.state::<App>();
                 let s = st.settings.lock().unwrap().clone();
-                if s.start_all_on_launch {
+                if s.start_all_on_launch && s.modules.iter().any(|m| m == "lamp") {
                     let mut m = st.manager.lock().unwrap();
                     let _ = start_all_inner(&s, &mut m);
                     let _ = handle.emit("services-changed", ());

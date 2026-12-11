@@ -82,6 +82,21 @@ pub struct Settings {
     pub php_ext: Option<Vec<String>>,
     /// Cloudflare Tunnel (share sites on the internet).
     pub tunnel: crate::tunnel::TunnelSettings,
+    /// Docker engine for the Docker workspace: "" = find one (pipe/TCP), or
+    /// npipe:<name>, tcp://host:port, wsl:<distro>.
+    pub docker_endpoint: String,
+    /// Workspaces switched on in Settings → Modules & Plugins ("lamp", "docker").
+    /// At least one known module stays on; unknown ids are kept (newer versions).
+    pub modules: Vec<String>,
+}
+
+pub const MODULES: &[&str] = &["lamp", "docker"];
+
+/// Empty or no known module → LAMP only (the default for every existing install).
+pub fn normalize_modules(m: &mut Vec<String>) {
+    let mut seen = vec![];
+    m.retain(|x| { let keep = !x.is_empty() && !seen.contains(x); seen.push(x.clone()); keep });
+    if !m.iter().any(|x| MODULES.contains(&x.as_str())) { m.insert(0, "lamp".into()); }
 }
 
 impl Default for Settings {
@@ -105,6 +120,8 @@ impl Default for Settings {
             php_ini: default_php_ini(),
             php_ext: None,
             tunnel: Default::default(),
+            docker_endpoint: String::new(),
+            modules: vec!["lamp".into()],
         }
     }
 }
@@ -239,6 +256,7 @@ impl Settings {
             Settings::default()
         };
         s.home = home.to_path_buf();
+        normalize_modules(&mut s.modules);
         s.ensure_layout()?;
         Ok(s)
     }
@@ -305,5 +323,26 @@ mod home_tests {
         assert!(!user_dir(Path::new(r"C:\Program Files\WindowsApps\x")));
         assert!(check_tld("wgt").is_ok() && check_tld("test").is_ok());
         assert!(check_tld("dev").is_err() && check_tld("a").is_err() && check_tld("w.g").is_err());
+    }
+}
+
+#[cfg(test)]
+mod module_tests {
+    use super::*;
+    #[test]
+    fn modules_default_and_normalize() {
+        let s: Settings = serde_json::from_str("{\"tld\":\"wgt\"}").unwrap();
+        let mut m = s.modules.clone();
+        normalize_modules(&mut m);
+        assert_eq!(m, vec!["lamp"]);
+        let mut e: Vec<String> = vec![];
+        normalize_modules(&mut e);
+        assert_eq!(e, vec!["lamp"]);
+        let mut u = vec!["future".to_string()];
+        normalize_modules(&mut u);
+        assert_eq!(u, vec!["lamp", "future"]);
+        let mut d = vec!["docker".to_string(), "docker".to_string()];
+        normalize_modules(&mut d);
+        assert_eq!(d, vec!["docker"]);
     }
 }
