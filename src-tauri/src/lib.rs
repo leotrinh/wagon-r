@@ -82,7 +82,7 @@ async fn service(app: tauri::AppHandle, name: String, action: String) -> R<()> {
         let mut m = st.manager.lock().unwrap();
         match action.as_str() {
             "start" => m.start(&s, k),
-            "stop" => m.stop(&s, k),
+            "stop" => m.stop_user(&s, k),
             "restart" => m.restart(&s, k),
             _ => Err(anyhow::anyhow!("unknown action {action}")),
         }
@@ -610,7 +610,7 @@ async fn site_probe(app: tauri::AppHandle) -> Vec<vhost::Probe> {
         let st = app.state::<App>();
         let s = st.settings.lock().unwrap().clone();
         let mut m = st.manager.lock().unwrap();
-        let port = if m.is_running(Kind::Apache) { s.ports.http } else if m.is_running(Kind::Nginx) { s.ports.nginx } else { return vec![] };
+        let port = if m.is_running(Kind::Apache) || (m.is_running(Kind::Nginx) && services::nginx_is_main()) { s.ports.http } else if m.is_running(Kind::Nginx) { s.ports.nginx } else { return vec![] };
         drop(m);
         vhost::probe(&vhost::scan(&s), port)
     }).await.unwrap_or_default()

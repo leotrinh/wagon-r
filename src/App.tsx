@@ -14,7 +14,7 @@ type State = "stopped" | "running" | "error" | "missing";
 interface SysService { name: string; display?: string; state?: string; start_mode?: string }
 interface HttpOwner { queue?: string; urls: string[]; pids: number[]; image?: string; services: SysService[] }
 interface PortInfo { port: number; free: boolean; pid?: number; process?: string; path?: string; reserved?: [number, number]; http?: HttpOwner[] }
-interface Status { kind: Kind; state: State; version?: string; port: number; pid?: number; message?: string; conflict?: PortInfo }
+interface Status { kind: Kind; state: State; version?: string; port: number; pid?: number; message?: string; conflict?: PortInfo; also?: number[] }
 interface Install { kind: Kind; version: string; path: string; source: string }
 interface Site { name: string; domain: string; root: string; dir: string; stack: string; aliases: string[]; linked: boolean; modified: number }
 interface Probe { name: string; code: number; ms: number }
@@ -425,7 +425,8 @@ function Sites({ snap, busy, run }: { snap: Snapshot; busy: Record<string, boole
 
   const st = snap.settings;
   const apacheUp = snap.services.some((x) => x.kind === "apache" && x.state === "running");
-  const httpPort = apacheUp || !webUp ? st.ports.http : st.ports.nginx;
+  const nginxMain = snap.services.some((x) => x.kind === "nginx" && x.state === "running" && (x.also ?? []).includes(st.ports.http));
+  const httpPort = apacheUp || nginxMain || !webUp ? st.ports.http : st.ports.nginx;
   const sslOn = st.ssl;
   const phpVer = snap.services.find((x) => x.kind === "php")?.version?.match(/\d+\.\d+(\.\d+)?/)?.[0];
   const share = (s: Site) => tun?.shares.find((x) => x.site === s.name);
