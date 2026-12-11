@@ -104,7 +104,8 @@ export default function App() {
   const setCollapsed = (v: boolean) => { setCollapsedS(v); localStorage.setItem("wagonr-side", v ? "1" : "0"); };
   const [wsSaved, setWsSaved] = useState(() => localStorage.getItem("wagonr-ws") ?? "lamp");
   const [dtab, setDtabS] = useState<DockerTab>(() => (DOCKER_TABS.some(([k]) => k === localStorage.getItem("wagonr-dtab")) ? localStorage.getItem("wagonr-dtab") as DockerTab : "containers"));
-  const known = (snap?.settings.modules ?? ["lamp"]).filter((m) => m === "lamp" || m === "docker");
+  const on = snap?.settings.modules ?? ["lamp"];
+  const known = ["lamp", "docker"].filter((m) => on.includes(m));
   const mods = known.length ? known : ["lamp"];
   // the saved workspace may have been switched off: fall back to the first one that is on
   const ws = mods.includes(wsSaved) ? wsSaved : mods[0];

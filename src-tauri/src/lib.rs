@@ -1005,8 +1005,8 @@ pub fn run() {
     let minimized = std::env::args().any(|a| a == "--minimized");
     let mut builder = tauri::Builder::default();
     // one Wagon R at a time: a second launch just brings the running one to front.
-    // WAGONR_SECOND_INSTANCE=1 (tests with their own WAGONR_HOME) skips it.
-    if std::env::var_os("WAGONR_SECOND_INSTANCE").is_none() {
+    // WAGONR_SECOND_INSTANCE=1 together with its own WAGONR_HOME (tests) skips it.
+    if std::env::var_os("WAGONR_SECOND_INSTANCE").is_none() || std::env::var_os("WAGONR_HOME").is_none() {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)));
     }
     builder
