@@ -28,7 +28,7 @@ const P = {
 };
 
 // ------------------------------------------------------------------ types
-interface Ctr { id: string; name: string; image: string; state: string; status: string; project: string; service: string; ports: string[]; web_port?: number | null; created: number; volumes: string[] }
+interface Ctr { id: string; name: string; image: string; state: string; status: string; project: string; service: string; ports: string[]; web_port?: number | null; created: number; volumes: string[]; workdir: string; config_files: string }
 interface Img { id: string; tags: string[]; size: number; created: number; used_by: number }
 interface Vol { name: string; driver: string; project: string; used_by: string[]; created: string }
 interface Net { id: string; name: string; driver: string; scope: string; project: string; builtin: boolean }
@@ -153,13 +153,28 @@ function Containers({ o, run, busy }: { o: Overview; run: Run; busy: Record<stri
   const act = (c: Ctr, a: string) => run(`dk-${c.id}`, () => invoke("docker_action", { id: c.id, action: a }));
   const proj = (p: string, a: string) => run(`dkp-${p}`, () => invoke("docker_project", { project: p, action: a }));
   const [runOpen, setRunOpen] = useState(false);
+  const [composeOpen, setComposeOpen] = useState(false);
+  const [out, setOut] = useState<{ title: string; text: string; err?: boolean } | null>(null);
+  const wslEngine = o.engine.endpoint.startsWith("wsl:");
+  const compose = async (p: string, cs: Ctr[], action: string) => {
+    const c = cs.find((x) => x.workdir) ?? cs[0];
+    try {
+      const r = await run(`dkp-${p}`, () => invoke<string>("docker_compose", { dir: c.workdir, files: c.config_files, project: p, action }).then((text) => { setOut({ title: `compose ${action} · ${p}`, text: text || t("Done") }); return text; }));
+      return r;
+    } catch { return null; }
+  };
   return (
     <>
       <div className="head dk-head">
         <div><h1>{t("Containers")}</h1><p>{running} {t("running")} · {o.containers.length} {t("total")} · <span className="mono">{o.engine.endpoint}</span></p></div>
-        <button className="btn primary" onClick={() => setRunOpen(true)}>＋ {t("Run container")}</button>
+        <span className="row" style={{ gap: 6 }}>
+          <button className="btn" onClick={() => setComposeOpen(true)}>{t("Compose up…")}</button>
+          <button className="btn primary" onClick={() => setRunOpen(true)}>＋ {t("Run container")}</button>
+        </span>
       </div>
-      {runOpen && <RunDialog wsl={o.engine.endpoint.startsWith("wsl:")} run={run} busy={busy} onClose={() => setRunOpen(false)} />}
+      {runOpen && <RunDialog wsl={wslEngine} run={run} busy={busy} onClose={() => setRunOpen(false)} />}
+      {composeOpen && <ComposeDialog wsl={wslEngine} run={run} busy={busy} onClose={() => setComposeOpen(false)} />}
+      {out && <OutputDialog title={out.title} text={out.text} onClose={() => setOut(null)} />}
       {!o.containers.length ? <div className="card empty">{t("No containers yet. Run one with docker run or docker compose up, it shows up here.")}</div> : (
         <div className="dk-split">
           <div className="card dk-list">
@@ -179,6 +194,10 @@ function Containers({ o, run, busy }: { o: Overview; run: Run; busy: Record<stri
                       {p && <span className="dk-acts">
                         <button title={t("Start all")} disabled={busy[`dkp-${p}`] || up === cs.length} onClick={() => proj(p, "start")}><I d={P.play} s={14} /></button>
                         <button title={t("Stop all")} disabled={busy[`dkp-${p}`] || up === 0} onClick={() => proj(p, "stop")}><I d={P.stop} s={14} /></button>
+                        {wslEngine && cs.some((c) => c.workdir) && <>
+                          <button title={t("compose up: apply changes in the compose file")} disabled={busy[`dkp-${p}`]} onClick={() => compose(p, cs, "up")}><I d={P.refresh} s={14} /></button>
+                          <button title={t("compose down: remove the project's containers (volumes kept)")} disabled={busy[`dkp-${p}`]} onClick={() => setAsk({ title: `compose down · ${p}?`, body: t("Containers and networks of this project are removed. Volumes (data) are kept. compose up creates them again."), ok: "compose down", onOk: () => compose(p, cs, "down") })}><I d={P.trash} s={14} /></button>
+                        </>}
                       </span>}
                     </div>
                     {!closed && cs.map((c) => {
@@ -425,6 +444,95 @@ function Networks({ o, run, busy }: { o: Overview; run: Run; busy: Record<string
   );
 }
 
+// ------------------------------------------------------------------ compose
+function OutputDialog({ title, text, onClose }: { title: string; text: string; onClose: () => void }) {
+  useEffect(() => { const k = (e: KeyboardEvent) => e.key === "Escape" && onClose(); window.addEventListener("keydown", k); return () => window.removeEventListener("keydown", k); }, [onClose]);
+  return (
+    <div className="modal-bg" onClick={onClose}>
+      <div className="modal dk-run" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-head"><span className="mono">{title}</span></div>
+        <div className="dk-form">
+          <pre className="dk-out">{text}</pre>
+          <div className="row" style={{ justifyContent: "flex-end" }}><button className="btn" onClick={onClose}>{t("Close")}</button></div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+interface CliState { docker?: string | null; compose?: string | null; dir: string }
+
+function CliInstall({ run, busy, onDone }: { run: Run; busy: Record<string, boolean>; onDone?: () => void }) {
+  const [st, setSt] = useState<CliState | null>(null);
+  const load = useCallback(() => { invoke<CliState>("docker_cli_state").then(setSt).catch(() => {}); }, []);
+  useEffect(load, [load]);
+  if (!st) return null;
+  const ok = st.docker != null && st.compose != null;
+  return (
+    <div style={{ display: "grid", gap: 8 }}>
+      <b>{t("Docker CLI + Compose")}</b>
+      <span className="muted" style={{ fontSize: 13 }}>{t("Needed for compose up/down. Official Linux builds (download.docker.com, GitHub docker/compose) kept in the Wagon R folder and run inside the WSL distro: nothing is installed in the distro.")}</span>
+      <div className="row" style={{ gap: 8 }}>
+        {ok ? <span className="pill good">docker {st.docker || "✓"} · compose {st.compose || "✓"}</span> : <span className="pill warn">{t("Not installed")}</span>}
+        <button className={`btn sm ${ok ? "" : "primary"}`} disabled={busy["dk-cli"]} onClick={async () => { await run("dk-cli", () => invoke<string>("docker_cli_install"), t("Docker CLI + Compose installed")); load(); onDone?.(); }}>
+          {busy["dk-cli"] ? t("Downloading… (about 100 MB)") : ok ? t("Update") : t("Install (about 100 MB)")}</button>
+      </div>
+      <span className="muted mono" style={{ fontSize: 11 }}>{st.dir}</span>
+    </div>
+  );
+}
+
+function ComposeDialog({ wsl, run, busy, onClose }: { wsl: boolean; run: Run; busy: Record<string, boolean>; onClose: () => void }) {
+  const [dir, setDir] = useState(() => localStorage.getItem("wagonr-compose-dir") ?? "");
+  const [file, setFile] = useState<string | null>(null);
+  const [project, setProject] = useState("");
+  const [out, setOut] = useState<{ text: string; err?: boolean } | null>(null);
+  const [missing, setMissing] = useState(false);
+  useEffect(() => { const k = (e: KeyboardEvent) => e.key === "Escape" && onClose(); window.addEventListener("keydown", k); return () => window.removeEventListener("keydown", k); }, [onClose]);
+  useEffect(() => {
+    const d = dir.trim();
+    if (!/^[a-zA-Z]:[\\/]/.test(d)) { setFile(null); return; }
+    const h = setTimeout(() => invoke<string | null>("docker_find_compose", { dir: d }).then(setFile).catch(() => setFile(null)), 250);
+    return () => clearTimeout(h);
+  }, [dir]);
+  const folderName = dir.trim().replace(/[\\/]+$/, "").split(/[\\/]/).pop() ?? "";
+  const defProject = folderName.toLowerCase().replace(/[^a-z0-9_-]/g, "");
+  const go = async (action: string) => {
+    setOut(null); setMissing(false);
+    localStorage.setItem("wagonr-compose-dir", dir.trim());
+    try {
+      const text = await invoke<string>("docker_compose", { dir: dir.trim(), files: file ?? "", project: project.trim() || defProject, action });
+      setOut({ text: text || t("Done") });
+    } catch (e) {
+      if (String(e).includes("compose-missing")) setMissing(true); else setOut({ text: String(e), err: true });
+    }
+  };
+  const working = Object.keys(busy).some((k) => k === "dk-compose" && busy[k]);
+  const act = (a: string) => run("dk-compose", () => go(a));
+  return (
+    <div className="modal-bg" onClick={onClose}>
+      <div className="modal dk-run" role="dialog" aria-modal="true" aria-label={t("Compose up…")} onClick={(e) => e.stopPropagation()}>
+        <div className="modal-head"><span>docker compose</span></div>
+        <div className="dk-form">
+          {!wsl && <span className="msg warn">{t("Compose runs with the WSL engine. Start Docker in a WSL distro on the Engine page first.")}</span>}
+          <label>{t("Project folder")}<input className="mono dk-inp" value={dir} onChange={(e) => setDir(e.target.value)} placeholder={"D:\\projects\\shop"} spellCheck={false} />
+            <small className={file ? "" : "muted"}>{dir.trim() ? (file ? `✓ ${file}` : t("No compose.yaml / docker-compose.yml found in this folder")) : t("The folder that holds compose.yaml or docker-compose.yml")}</small></label>
+          <label>{t("Project name")}<input className="mono dk-inp" value={project} onChange={(e) => setProject(e.target.value)} placeholder={defProject || "shop"} spellCheck={false} /></label>
+          <span className="muted" style={{ fontSize: 12 }}>{t("Folders on C:/D: are reached from WSL through /mnt and are slower for big trees (node_modules, vendor). Fine for most projects.")}</span>
+          {missing && <div className="card" style={{ padding: 12 }}><CliInstall run={run} busy={busy} onDone={() => setMissing(false)} /></div>}
+          {out && <pre className={`dk-out ${out.err ? "err" : ""}`}>{out.text}</pre>}
+          <div className="row" style={{ justifyContent: "flex-end", gap: 8, flexWrap: "wrap" }}>
+            <button className="btn" onClick={onClose}>{t("Close")}</button>
+            <button className="btn" disabled={!wsl || !file || working} onClick={() => act("pull")}>{t("Pull images")}</button>
+            <button className="btn" disabled={!wsl || !file || working} onClick={() => act("build")}>{t("Build + up")}</button>
+            <button className="btn primary" disabled={!wsl || !file || working} onClick={() => act("up")}>{working ? t("Working…") : "compose up -d"}</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // ------------------------------------------------------------------ run dialog
 function RunDialog({ wsl, run, busy, onClose }: { wsl: boolean; run: Run; busy: Record<string, boolean>; onClose: () => void }) {
   const [image, setImage] = useState("");
@@ -572,6 +680,7 @@ function EngineView({ st, o, run, busy }: { st: DockerState; o: Overview; run: R
       <div className="card" style={{ padding: 16, display: "grid", gap: 12 }}>
         <EndpointField setting={st.setting} run={run} busy={busy} />
       </div>
+      {wsl && <div className="card" style={{ padding: 16 }}><CliInstall run={run} busy={busy} /></div>}
       <div className="card" style={{ padding: 16, display: "grid", gap: 10 }}>
         <b>{t("Clean up")}</b>
         <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>

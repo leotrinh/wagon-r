@@ -212,6 +212,28 @@ async fn docker_run(app: tauri::AppHandle, spec: docker::RunSpec) -> R<String> {
 }
 
 #[tauri::command]
+async fn docker_cli_state(app: tauri::AppHandle) -> R<docker::CliState> {
+    let s = app.state::<App>().settings.lock().unwrap().clone();
+    Ok(docker::cli_state(&s))
+}
+
+#[tauri::command]
+async fn docker_cli_install(app: tauri::AppHandle) -> R<String> {
+    let s = app.state::<App>().settings.lock().unwrap().clone();
+    blocking(move || docker::install_cli(&s)).await
+}
+
+/// `docker compose <action>` for a folder (Compose up dialog) or a running project (its labels).
+#[tauri::command]
+async fn docker_compose(app: tauri::AppHandle, dir: String, files: String, project: String, action: String) -> R<String> {
+    let s = app.state::<App>().settings.lock().unwrap().clone();
+    blocking(move || docker::compose(&s, &docker_ep(&app)?, &dir, &files, &project, &action)).await
+}
+
+#[tauri::command]
+fn docker_find_compose(dir: String) -> Option<String> { docker::find_compose_file(dir.trim()) }
+
+#[tauri::command]
 async fn docker_prune(app: tauri::AppHandle, what: String) -> R<u64> {
     blocking(move || docker::prune(&docker_ep(&app)?, &what)).await
 }
@@ -1028,7 +1050,7 @@ pub fn run() {
             sync_hosts, log_list, log_tail, log_clear, catalog, download, open_path, config_test,
             install_missing, missing, ssl_status, ssl_enable, ssl_disable, autostart_get, autostart_set,
             import_inspect, import_run, create_site, list_dbs, open_db, move_legacy, set_home, open_url, site_probe, open_terminal, open_editor, site_link, site_delete, site_aliases, set_tld, metrics, rt_state, rt_available, rt_install, rt_use, rt_remove, rt_add_path, mysql_sources, mysql_source_dbs, mysql_import, kill_pid, reset_reserved_ports, port_check_deep, stop_win_service, reveal_path, list_listeners, tunnel_status, tunnel_verify, site_share, site_unshare, php_exts, php_ext_set, php_ext_install, conf_get, conf_save,
-            docker_overview, docker_action, docker_project, docker_logs, docker_inspect, docker_stats, docker_remove, docker_prune, docker_wsl_check, docker_wsl_engine, docker_set_endpoint, set_module, docker_pull, docker_run
+            docker_overview, docker_action, docker_project, docker_logs, docker_inspect, docker_stats, docker_remove, docker_prune, docker_wsl_check, docker_wsl_engine, docker_set_endpoint, set_module, docker_pull, docker_run, docker_cli_state, docker_cli_install, docker_compose, docker_find_compose
         ])
         .setup(move |app| {
             build_tray(app)?;

@@ -307,6 +307,9 @@ pub struct Ctr {
     pub web_port: Option<u16>,
     pub created: i64,
     pub volumes: Vec<String>,
+    /// com.docker.compose.project.working_dir / config_files (for up/down/pull of the project)
+    pub workdir: String,
+    pub config_files: String,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -372,6 +375,7 @@ pub fn parse_containers(v: &Value) -> Vec<Ctr> {
             id: s(c, "Id"), name, image: s(c, "Image"), state: s(c, "State"), status: s(c, "Status"),
             project: label(c, "com.docker.compose.project"), service: label(c, "com.docker.compose.service"),
             ports, web_port, created: c.get("Created").and_then(|x| x.as_i64()).unwrap_or(0), volumes,
+            workdir: label(c, "com.docker.compose.project.working_dir"), config_files: label(c, "com.docker.compose.project.config_files"),
         }
     }).collect();
     out.sort_by(|a, b| (a.project.is_empty(), &a.project, &a.service, &a.name).cmp(&(b.project.is_empty(), &b.project, &b.service, &b.name)));
@@ -689,6 +693,167 @@ pub fn run(ep: &Endpoint, s: &RunSpec) -> anyhow::Result<String> {
     Ok(id)
 }
 
+// ---------------------------------------------------------------- docker CLI + compose (for the WSL engine)
+// Official static Linux binaries, kept under <home>/bin/docker-cli and run from /mnt/<drive>
+// inside the distro: nothing is installed into the distro itself.
+
+pub fn cli_dir(s: &crate::config::Settings) -> std::path::PathBuf { s.home.join("bin").join("docker-cli") }
+
+/// D:\x\y → /mnt/d/x/y
+pub fn wsl_path(p: &std::path::Path) -> String { host_path(&Endpoint::Wsl(String::new()), &p.display().to_string()) }
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct CliState { pub docker: Option<String>, pub compose: Option<String>, pub dir: String }
+
+pub fn cli_state(s: &crate::config::Settings) -> CliState {
+    let d = cli_dir(s);
+    let read = |f: &str| std::fs::read_to_string(d.join(f)).ok().map(|x| x.trim().to_string()).filter(|x| !x.is_empty());
+    CliState {
+        docker: d.join("docker").is_file().then(|| read("docker.version").unwrap_or_default()),
+        compose: d.join("cli-plugins").join("docker-compose").is_file().then(|| read("compose.version").unwrap_or_default()),
+        dir: d.display().to_string(),
+    }
+}
+
+fn http() -> anyhow::Result<reqwest::blocking::Client> {
+    Ok(reqwest::blocking::Client::builder().user_agent("wagon-r").timeout(Duration::from_secs(900)).build()?)
+}
+
+/// Highest docker-X.Y.Z.tgz in Docker's static index.
+pub fn latest_static(index_html: &str) -> Option<String> {
+    let mut best: Option<((u32, u32, u32), String)> = None;
+    let mut rest = index_html;
+    while let Some(i) = rest.find("docker-") {
+        rest = &rest[i + 7..];
+        let end = rest.find(".tgz").unwrap_or(0);
+        let v = &rest[..end];
+        let p: Vec<u32> = v.split('.').filter_map(|x| x.parse().ok()).collect();
+        if end > 0 && p.len() == 3 && v.split('.').count() == 3 {
+            let k = (p[0], p[1], p[2]);
+            if best.as_ref().map_or(true, |b| k > b.0) { best = Some((k, v.to_string())); }
+        }
+    }
+    best.map(|b| b.1)
+}
+
+fn sha256_file(p: &std::path::Path) -> anyhow::Result<String> {
+    let mut c = Command::new("powershell");
+    c.args(["-NoProfile", "-Command", &format!("(Get-FileHash -Algorithm SHA256 -LiteralPath '{}').Hash", p.display())]);
+    let o = hidden(&mut c).output()?;
+    Ok(String::from_utf8_lossy(&o.stdout).trim().to_ascii_lowercase())
+}
+
+/// Downloads docker (CLI) and the compose plugin. Returns "docker X, compose vY".
+pub fn install_cli(s: &crate::config::Settings) -> anyhow::Result<String> {
+    let c = http()?;
+    let dir = cli_dir(s);
+    let tmp = dir.join(".tmp");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("x"))?;
+    std::fs::create_dir_all(dir.join("cli-plugins"))?;
+    // docker CLI from the static tarball (only docker/docker is kept)
+    let idx = c.get("https://download.docker.com/linux/static/stable/x86_64/").send()?.error_for_status()?.text()?;
+    let v = latest_static(&idx).ok_or_else(|| anyhow::anyhow!("no docker version found on download.docker.com"))?;
+    let tgz = tmp.join("docker.tgz");
+    let mut r = c.get(format!("https://download.docker.com/linux/static/stable/x86_64/docker-{v}.tgz")).send()?.error_for_status()?;
+    std::io::copy(&mut r, &mut std::fs::File::create(&tgz)?)?;
+    let mut t = Command::new("tar");
+    t.arg("-xzf").arg(&tgz).arg("-C").arg(tmp.join("x")).arg("docker/docker");
+    let o = hidden(&mut t).output()?;
+    if !o.status.success() { anyhow::bail!("tar: {}", String::from_utf8_lossy(&o.stderr)); }
+    std::fs::copy(tmp.join("x").join("docker").join("docker"), dir.join("docker"))?;
+    std::fs::write(dir.join("docker.version"), &v)?;
+    // compose plugin from GitHub releases, checked against its .sha256
+    let rel: Value = serde_json::from_str(&c.get("https://api.github.com/repos/docker/compose/releases/latest").send()?.error_for_status()?.text()?)?;
+    let tag = rel.get("tag_name").and_then(|x| x.as_str()).ok_or_else(|| anyhow::anyhow!("no compose release"))?.to_string();
+    let base = format!("https://github.com/docker/compose/releases/download/{tag}/docker-compose-linux-x86_64");
+    let want = c.get(format!("{base}.sha256")).send()?.error_for_status()?.text()?.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+    let bin = tmp.join("docker-compose");
+    let mut r = c.get(&base).send()?.error_for_status()?;
+    std::io::copy(&mut r, &mut std::fs::File::create(&bin)?)?;
+    let got = sha256_file(&bin)?;
+    if want.len() != 64 || got != want { anyhow::bail!("compose download checksum mismatch ({got} vs {want})"); }
+    std::fs::copy(&bin, dir.join("cli-plugins").join("docker-compose"))?;
+    std::fs::write(dir.join("compose.version"), &tag)?;
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(format!("docker {v}, compose {tag}"))
+}
+
+pub const COMPOSE_FILES: &[&str] = &["compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"];
+
+/// Folder for compose inside the distro: a Windows path becomes /mnt/<drive>/…
+fn linux_dir(dir: &str) -> anyhow::Result<String> {
+    let d = dir.trim().trim_end_matches(['\\', '/']);
+    if is_win_path(&format!("{d}\\")) || is_win_path(d) {
+        if !std::path::Path::new(&format!("{d}\\")).is_dir() { anyhow::bail!("folder {d} does not exist"); }
+        return Ok(host_path(&Endpoint::Wsl(String::new()), d));
+    }
+    if d.starts_with('/') && !d.contains("..") { return Ok(d.to_string()); }
+    anyhow::bail!("use a full folder path, e.g. D:\\projects\\shop")
+}
+
+fn safe_arg(a: &str) -> bool { !a.is_empty() && a.len() < 300 && !a.contains(['\0', '\n', '\r', '`', '$', ';', '|', '&']) }
+
+/// Runs `docker compose <action>` for a project inside the WSL distro of the engine.
+/// `files` = comma separated (as in the compose label) or empty to let compose find it.
+pub fn compose(s: &crate::config::Settings, ep: &Endpoint, dir: &str, files: &str, project: &str, action: &str) -> anyhow::Result<String> {
+    let Endpoint::Wsl(distro) = ep else { anyhow::bail!("compose runs with a WSL engine (Engine page): this engine is {}", ep.label()) };
+    let st = cli_state(s);
+    if st.docker.is_none() || st.compose.is_none() { anyhow::bail!("compose-missing"); }
+    let args: &[&str] = match action {
+        "up" => &["up", "-d", "--remove-orphans"],
+        "down" => &["down", "--remove-orphans"],
+        "pull" => &["pull"],
+        "restart" => &["restart"],
+        "stop" => &["stop"],
+        "start" => &["start"],
+        "build" => &["up", "-d", "--build", "--remove-orphans"],
+        _ => anyhow::bail!("unknown compose action {action}"),
+    };
+    let ldir = linux_dir(dir)?;
+    let cli = wsl_path(&cli_dir(s));
+    let mut c = Command::new("wsl.exe");
+    c.args(["-d", distro, "-u", "root", "-e", "env", &format!("DOCKER_CONFIG={cli}"), "COMPOSE_ANSI=never", &format!("{cli}/docker"), "compose", "--project-directory", &ldir]);
+    for f in files.split(',').map(str::trim).filter(|f| !f.is_empty()) {
+        let lf = if is_win_path(f) { host_path(&Endpoint::Wsl(String::new()), f) } else { f.to_string() };
+        if !safe_arg(&lf) { anyhow::bail!("invalid compose file {f:?}"); }
+        c.args(["-f", &lf]);
+    }
+    let p = project.trim();
+    if !p.is_empty() {
+        if !p.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || "-_".contains(ch)) { anyhow::bail!("project names use lowercase letters, digits, - and _"); }
+        c.args(["-p", p]);
+    }
+    if !safe_arg(&ldir) { anyhow::bail!("invalid folder"); }
+    c.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let child = hidden(&mut c).spawn()?;
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || { let _ = tx.send(child.wait_with_output()); });
+    let o = rx.recv_timeout(Duration::from_secs(1800)).map_err(|_| anyhow::anyhow!("compose did not finish within 30 min"))??;
+    let out = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    let clean: String = strip_ansi(&out);
+    if !o.status.success() { anyhow::bail!("{}", clean.trim()); }
+    Ok(clean.trim().to_string())
+}
+
+pub fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\u{1b}' {
+            if it.peek() == Some(&'[') { it.next(); while let Some(&n) = it.peek() { it.next(); if n.is_ascii_alphabetic() { break; } } }
+            continue;
+        }
+        if c != '\r' { out.push(c); }
+    }
+    out
+}
+
+/// Which compose file a folder has (Windows path), if any.
+pub fn find_compose_file(dir: &str) -> Option<String> {
+    COMPOSE_FILES.iter().find(|f| std::path::Path::new(dir).join(f).is_file()).map(|f| f.to_string())
+}
+
 // ---------------------------------------------------------------- WSL engine
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -909,6 +1074,17 @@ mod tests {
         let unc = RunSpec { image: "x".into(), mounts: vec![Mount { source: r"\\srv\share".into(), target: "/w".into() }], ..Default::default() };
         assert!(run_body(&wsl, &unc).is_err());
         assert!(run_body(&wsl, &RunSpec { image: "x".into(), env: vec!["NOEQ".into()], ..Default::default() }).is_err());
+    }
+
+    #[test]
+    fn cli_helpers() {
+        assert_eq!(latest_static("<a href=\"docker-27.5.1.tgz\">x</a> <a href=\"docker-29.10.2.tgz\"> <a href=\"docker-rootless-extras-29.10.2.tgz\"> docker-29.9.0.tgz"), Some("29.10.2".into()));
+        assert_eq!(wsl_path(std::path::Path::new(r"D:\DevSpaces\WagonR\bin\docker-cli")), "/mnt/d/DevSpaces/WagonR/bin/docker-cli");
+        assert_eq!(strip_ansi("\u{1b}[32mOK\u{1b}[0m done\r\n"), "OK done\n");
+        assert!(linux_dir("relative/dir").is_err());
+        assert_eq!(linux_dir("/home/leo/app").unwrap(), "/home/leo/app");
+        assert!(linux_dir(&std::env::temp_dir().display().to_string()).unwrap().starts_with("/mnt/"));
+        assert!(!safe_arg("a;rm -rf /") && safe_arg("/mnt/c/x/compose.yaml"));
     }
 
     /// Needs a running engine: cargo test --lib docker::tests::live -- --ignored --nocapture
