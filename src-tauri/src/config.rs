@@ -251,7 +251,7 @@ impl Settings {
     pub fn load(home: &Path) -> anyhow::Result<Settings> {
         let f = Self::file(home);
         let mut s: Settings = if f.exists() {
-            serde_json::from_str(&std::fs::read_to_string(&f)?)?
+            serde_json::from_str(std::fs::read_to_string(&f)?.trim_start_matches('\u{feff}'))?
         } else {
             Settings::default()
         };

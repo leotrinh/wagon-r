@@ -815,7 +815,8 @@ pub fn compose(s: &crate::config::Settings, ep: &Endpoint, dir: &str, files: &st
     let mut c = Command::new("wsl.exe");
     c.args(["-d", distro, "-u", "root", "-e", "env", &format!("DOCKER_CONFIG={cli}"), "COMPOSE_ANSI=never", &format!("{cli}/docker"), "compose", "--project-directory", &ldir]);
     for f in files.split(',').map(str::trim).filter(|f| !f.is_empty()) {
-        let lf = if is_win_path(f) { host_path(&Endpoint::Wsl(String::new()), f) } else { f.to_string() };
+        // a bare file name (compose.yaml) is relative to the project folder, not to wsl.exe's cwd
+        let lf = if is_win_path(f) { host_path(&Endpoint::Wsl(String::new()), f) } else if f.starts_with('/') { f.to_string() } else { format!("{ldir}/{f}") };
         if !safe_arg(&lf) { anyhow::bail!("invalid compose file {f:?}"); }
         c.args(["-f", &lf]);
     }
