@@ -234,6 +234,66 @@ async fn docker_compose(app: tauri::AppHandle, dir: String, files: String, proje
 fn docker_find_compose(dir: String) -> Option<String> { docker::find_compose_file(dir.trim()) }
 
 #[tauri::command]
+async fn docker_exec(app: tauri::AppHandle, id: String, line: String) -> R<docker::ExecOut> {
+    blocking(move || docker::run_command(&docker_ep(&app)?, &id, &line)).await
+}
+
+#[tauri::command]
+async fn docker_shell(app: tauri::AppHandle, id: String) -> R<()> {
+    let s = app.state::<App>().settings.lock().unwrap().clone();
+    blocking(move || docker::open_shell(&s, &docker_ep(&app)?, &id)).await
+}
+
+#[tauri::command]
+async fn docker_ls(app: tauri::AppHandle, id: String, path: String) -> R<Vec<docker::FileEntry>> {
+    blocking(move || docker::list_dir(&docker_ep(&app)?, &id, &path)).await
+}
+
+#[tauri::command]
+async fn docker_cat(app: tauri::AppHandle, id: String, path: String) -> R<docker::FileText> {
+    blocking(move || docker::read_file(&docker_ep(&app)?, &id, &path)).await
+}
+
+#[tauri::command]
+async fn docker_download(app: tauri::AppHandle, id: String, path: String) -> R<String> {
+    blocking(move || docker::download_file(&docker_ep(&app)?, &id, &path)).await
+}
+
+#[tauri::command]
+async fn docker_upload(app: tauri::AppHandle, id: String, dir: String, name: String, data: Vec<u8>) -> R<()> {
+    blocking(move || docker::upload_file(&docker_ep(&app)?, &id, &dir, &name, &data)).await
+}
+
+#[derive(Serialize)]
+struct ShellState { distro: Option<String>, cli: bool, enabled: bool, on_path: bool, shims: String, wins: Option<String> }
+
+/// Is `docker` in a Windows terminal the WSL engine? (shim written, shims on PATH, what wins first)
+#[tauri::command]
+async fn docker_shell_state(app: tauri::AppHandle) -> R<ShellState> {
+    let s = app.state::<App>().settings.lock().unwrap().clone();
+    blocking(move || Ok(ShellState {
+        distro: s.docker_endpoint.strip_prefix("wsl:").map(String::from),
+        cli: docker::cli_state(&s).docker.is_some(),
+        enabled: s.docker_shim,
+        on_path: rt::on_path(&s),
+        shims: rt::shims(&s).display().to_string(),
+        wins: rt::path_hit_pub(&s, "docker"),
+    })).await
+}
+
+/// Turn the docker shim on/off; on also puts the shims folder on the user PATH (explicit click).
+#[tauri::command]
+async fn docker_shell_set(app: tauri::AppHandle, on: bool) -> R<()> {
+    blocking(move || {
+        let st = app.state::<App>();
+        let s = { let mut g = st.settings.lock().unwrap(); g.docker_shim = on; g.save()?; g.clone() };
+        rt::write_shims(&s)?;
+        if on { rt::add_to_path(&s)?; }
+        Ok(())
+    }).await
+}
+
+#[tauri::command]
 async fn docker_prune(app: tauri::AppHandle, what: String) -> R<u64> {
     blocking(move || docker::prune(&docker_ep(&app)?, &what)).await
 }
@@ -253,6 +313,7 @@ async fn docker_wsl_engine(app: tauri::AppHandle, distro: String, start: bool) -
             let mut s = st.settings.lock().unwrap();
             s.docker_endpoint = format!("wsl:{distro}");
             s.save()?;
+            let _ = rt::write_shims(&s); // the docker shim follows the engine's distro
         }
         Ok(())
     }).await
@@ -293,7 +354,8 @@ fn save_settings(app: State<App>, settings: Settings) -> R<()> {
     // modules and the Docker engine have their own commands (no stale overwrite from a form)
     let modules = cur.modules.clone();
     let docker_endpoint = cur.docker_endpoint.clone();
-    *cur = Settings { home, tld, modules, docker_endpoint, ..settings };
+    let docker_shim = cur.docker_shim;
+    *cur = Settings { home, tld, modules, docker_endpoint, docker_shim, ..settings };
     cur.save().map_err(e)
 }
 
@@ -1050,7 +1112,8 @@ pub fn run() {
             sync_hosts, log_list, log_tail, log_clear, catalog, download, open_path, config_test,
             install_missing, missing, ssl_status, ssl_enable, ssl_disable, autostart_get, autostart_set,
             import_inspect, import_run, create_site, list_dbs, open_db, move_legacy, set_home, open_url, site_probe, open_terminal, open_editor, site_link, site_delete, site_aliases, set_tld, metrics, rt_state, rt_available, rt_install, rt_use, rt_remove, rt_add_path, mysql_sources, mysql_source_dbs, mysql_import, kill_pid, reset_reserved_ports, port_check_deep, stop_win_service, reveal_path, list_listeners, tunnel_status, tunnel_verify, site_share, site_unshare, php_exts, php_ext_set, php_ext_install, conf_get, conf_save,
-            docker_overview, docker_action, docker_project, docker_logs, docker_inspect, docker_stats, docker_remove, docker_prune, docker_wsl_check, docker_wsl_engine, docker_set_endpoint, set_module, docker_pull, docker_run, docker_cli_state, docker_cli_install, docker_compose, docker_find_compose
+            docker_overview, docker_action, docker_project, docker_logs, docker_inspect, docker_stats, docker_remove, docker_prune, docker_wsl_check, docker_wsl_engine, docker_set_endpoint, set_module, docker_pull, docker_run, docker_cli_state, docker_cli_install, docker_compose, docker_find_compose,
+            docker_exec, docker_shell, docker_ls, docker_cat, docker_download, docker_upload, docker_shell_state, docker_shell_set
         ])
         .setup(move |app| {
             build_tray(app)?;

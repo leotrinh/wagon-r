@@ -223,15 +223,20 @@ fn roundtrip_blocking(ep: &Endpoint, req: &[u8], timeout: Duration) -> anyhow::R
 
 /// One request with a hard deadline: a hung engine never hangs the app.
 pub fn request(ep: &Endpoint, method: &str, path: &str, body: Option<&Value>, timeout: Duration) -> anyhow::Result<Resp> {
-    let data = body.map(|b| b.to_string()).unwrap_or_default();
-    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: docker\r\nUser-Agent: wagon-r\r\nConnection: close\r\n");
-    if body.is_some() { req += "Content-Type: application/json\r\n"; }
-    if body.is_some() || method == "POST" { req += &format!("Content-Length: {}\r\n", data.len()); }
-    req += "\r\n";
-    req += &data;
+    let data = body.map(|b| b.to_string().into_bytes());
+    request_raw(ep, method, path, data.as_deref().map(|d| ("application/json", d)), timeout)
+}
+
+pub fn request_raw(ep: &Endpoint, method: &str, path: &str, body: Option<(&str, &[u8])>, timeout: Duration) -> anyhow::Result<Resp> {
+    let mut head = format!("{method} {path} HTTP/1.1\r\nHost: docker\r\nUser-Agent: wagon-r\r\nConnection: close\r\n");
+    if let Some((ct, _)) = body { head += &format!("Content-Type: {ct}\r\n"); }
+    if body.is_some() || method == "POST" || method == "PUT" { head += &format!("Content-Length: {}\r\n", body.map(|b| b.1.len()).unwrap_or(0)); }
+    head += "\r\n";
+    let mut req = head.into_bytes();
+    if let Some((_, d)) = body { req.extend_from_slice(d); }
     let (tx, rx) = mpsc::channel();
     let ep2 = ep.clone();
-    std::thread::spawn(move || { let _ = tx.send(roundtrip_blocking(&ep2, req.as_bytes(), timeout)); });
+    std::thread::spawn(move || { let _ = tx.send(roundtrip_blocking(&ep2, &req, timeout)); });
     match rx.recv_timeout(timeout + Duration::from_secs(1)) {
         Ok(r) => r,
         Err(_) => anyhow::bail!("the engine did not answer within {}s", timeout.as_secs()),
@@ -858,6 +863,197 @@ pub fn find_compose_file(dir: &str) -> Option<String> {
     COMPOSE_FILES.iter().find(|f| std::path::Path::new(dir).join(f).is_file()).map(|f| f.to_string())
 }
 
+// ---------------------------------------------------------------- exec / shell / files
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExecOut { pub exit: i64, pub lines: Vec<LogLine> }
+
+/// Runs a command in a running container (no TTY) and returns its output and exit code.
+pub fn exec(ep: &Endpoint, id: &str, cmd: &[&str], timeout: Duration) -> anyhow::Result<ExecOut> {
+    need(id)?;
+    let c = request(ep, "POST", &format!("/containers/{id}/exec"), Some(&serde_json::json!({ "AttachStdout": true, "AttachStderr": true, "Tty": false, "Cmd": cmd })), Duration::from_secs(15))?.ok()?.json()?;
+    let eid = c.get("Id").and_then(|x| x.as_str()).ok_or_else(|| anyhow::anyhow!("no exec id"))?.to_string();
+    need(&eid)?;
+    let r = request(ep, "POST", &format!("/exec/{eid}/start"), Some(&serde_json::json!({ "Detach": false, "Tty": false })), timeout)?.ok()?;
+    let exit = get(ep, &format!("/exec/{eid}/json")).ok().and_then(|v| v.get("ExitCode").and_then(|x| x.as_i64())).unwrap_or(-1);
+    Ok(ExecOut { exit, lines: demux(&r.body).into_iter().map(|(err, text)| LogLine { err, text }).collect() })
+}
+
+pub fn run_command(ep: &Endpoint, id: &str, line: &str) -> anyhow::Result<ExecOut> {
+    if line.trim().is_empty() || line.len() > 4000 { anyhow::bail!("empty or too long command"); }
+    exec(ep, id, &["sh", "-c", line], Duration::from_secs(120)).map_err(|e| {
+        if format!("{e:#}").contains("executable file not found") { anyhow::anyhow!("this container has no shell (sh)") } else { e }
+    })
+}
+
+/// Opens an interactive shell for the container in Windows Terminal (or cmd).
+pub fn open_shell(s: &crate::config::Settings, ep: &Endpoint, id: &str) -> anyhow::Result<()> {
+    need(id)?;
+    let inner = "command -v bash >/dev/null && exec bash || exec sh";
+    let mut args: Vec<String> = match ep {
+        Endpoint::Wsl(d) => {
+            let cli = wsl_path(&cli_dir(s));
+            if !cli_dir(s).join("docker").is_file() { anyhow::bail!("compose-missing"); }
+            ["wsl.exe", "-d", d, "-u", "root", "-e", "env", &format!("DOCKER_CONFIG={cli}"), &format!("{cli}/docker")].iter().map(|x| x.to_string()).collect()
+        }
+        _ => vec!["docker".into(), "-H".into(), match ep { Endpoint::Pipe(n) => format!("npipe:////./pipe/{n}"), Endpoint::Tcp(a) => format!("tcp://{a}"), _ => unreachable!() }],
+    };
+    args.extend(["exec", "-it", id, "sh", "-c", inner].iter().map(|x| x.to_string()));
+    let short: String = id.chars().take(12).collect();
+    let wt = Command::new("wt").args(["new-tab", "--title", &format!("docker {short}")]).args(&args).spawn();
+    if wt.is_ok() { return Ok(()); }
+    let line = args.iter().map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a.clone() }).collect::<Vec<_>>().join(" ");
+    Command::new("cmd").args(["/C", "start", "", "cmd", "/K"]).raw_arg_compat(&line).spawn()?;
+    Ok(())
+}
+
+trait RawArg { fn raw_arg_compat(&mut self, s: &str) -> &mut Self; }
+impl RawArg for Command {
+    fn raw_arg_compat(&mut self, s: &str) -> &mut Self {
+        #[cfg(windows)] { use std::os::windows::process::CommandExt; self.raw_arg(s) }
+        #[cfg(not(windows))] { self.arg(s) }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FileEntry { pub name: String, pub kind: String, pub size: u64, pub mtime: i64 }
+
+/// Container paths: absolute, no NUL/newline.
+fn need_path(p: &str) -> anyhow::Result<()> {
+    if !p.starts_with('/') || p.contains(['\0', '\n', '\r']) || p.len() > 1000 { anyhow::bail!("invalid path {p:?}"); }
+    Ok(())
+}
+
+/// Parses `stat -c '%F|%s|%Y|%n'` lines.
+pub fn parse_listing(lines: &[LogLine]) -> Vec<FileEntry> {
+    let mut v: Vec<FileEntry> = lines.iter().filter(|l| !l.err).filter_map(|l| {
+        let mut it = l.text.splitn(4, '|');
+        let (t, sz, mt, path) = (it.next()?, it.next()?, it.next()?, it.next()?);
+        let name = path.rsplit('/').next().unwrap_or(path).to_string();
+        let kind = if t.contains("directory") { "dir" } else if t.contains("link") { "link" } else if t.contains("regular") { "file" } else { "other" };
+        Some(FileEntry { name, kind: kind.into(), size: sz.parse().unwrap_or(0), mtime: mt.parse().unwrap_or(0) })
+    }).filter(|e| !e.name.is_empty()).collect();
+    v.sort_by(|a, b| (a.kind != "dir", a.name.to_lowercase()).cmp(&(b.kind != "dir", b.name.to_lowercase())));
+    v
+}
+
+pub fn list_dir(ep: &Endpoint, id: &str, path: &str) -> anyhow::Result<Vec<FileEntry>> {
+    need_path(path)?;
+    let o = exec(ep, id, &["sh", "-c", "find \"$1\" -mindepth 1 -maxdepth 1 -exec stat -c '%F|%s|%Y|%n' {} +", "sh", path], Duration::from_secs(30))
+        .map_err(|e| if format!("{e:#}").contains("executable file not found") { anyhow::anyhow!("this container has no shell, files cannot be listed") } else { e })?;
+    if o.exit != 0 && o.lines.iter().all(|l| l.err) {
+        anyhow::bail!("{}", o.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join(" ").trim().to_string());
+    }
+    Ok(parse_listing(&o.lines))
+}
+
+pub const VIEW_MAX: usize = 256 * 1024;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FileText { pub text: String, pub truncated: bool, pub binary: bool }
+
+pub fn read_file(ep: &Endpoint, id: &str, path: &str) -> anyhow::Result<FileText> {
+    need_path(path)?;
+    let tar = archive(ep, id, path)?;
+    let (_, data) = tar_first_file(&tar).ok_or_else(|| anyhow::anyhow!("{path} is not a regular file"))?;
+    let truncated = data.len() > VIEW_MAX;
+    let d = &data[..data.len().min(VIEW_MAX)];
+    let binary = d.iter().take(8000).any(|b| *b == 0);
+    Ok(FileText { text: if binary { String::new() } else { String::from_utf8_lossy(d).to_string() }, truncated, binary })
+}
+
+fn archive(ep: &Endpoint, id: &str, path: &str) -> anyhow::Result<Vec<u8>> {
+    need(id)?;
+    let p: String = path.split('/').map(pct).collect::<Vec<_>>().join("/");
+    Ok(request(ep, "GET", &format!("/containers/{id}/archive?path={p}"), None, Duration::from_secs(120))?.ok()?.body)
+}
+
+/// Saves one file of the container into the Downloads folder; returns where.
+pub fn download_file(ep: &Endpoint, id: &str, path: &str) -> anyhow::Result<String> {
+    need_path(path)?;
+    let tar = archive(ep, id, path)?;
+    let (name, data) = tar_first_file(&tar).ok_or_else(|| anyhow::anyhow!("{path} is not a regular file"))?;
+    let base = std::path::Path::new(&name).file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
+    let dir = dirs::download_dir().unwrap_or_else(std::env::temp_dir);
+    let mut dest = dir.join(&base);
+    let mut n = 1;
+    while dest.exists() {
+        let (stem, ext) = match base.rsplit_once('.') { Some((a, b)) if !a.is_empty() => (a.to_string(), format!(".{b}")), _ => (base.clone(), String::new()) };
+        dest = dir.join(format!("{stem} ({n}){ext}"));
+        n += 1;
+    }
+    std::fs::write(&dest, data)?;
+    Ok(dest.display().to_string())
+}
+
+/// Puts one file into a folder of the container.
+pub fn upload_file(ep: &Endpoint, id: &str, dir: &str, name: &str, data: &[u8]) -> anyhow::Result<()> {
+    need(id)?;
+    need_path(dir)?;
+    if name.is_empty() || name.contains(['/', '\\', '\0']) || name == "." || name == ".." { anyhow::bail!("invalid file name"); }
+    if data.len() > 25 * 1024 * 1024 { anyhow::bail!("file too large (25 MB max)"); }
+    let tar = tar_single(name, data, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0))?;
+    let p: String = dir.split('/').map(pct).collect::<Vec<_>>().join("/");
+    request_raw(ep, "PUT", &format!("/containers/{id}/archive?path={p}"), Some(("application/x-tar", &tar)), Duration::from_secs(120))?.ok()?;
+    Ok(())
+}
+
+fn octal(field: &[u8]) -> u64 {
+    let s: String = field.iter().take_while(|b| **b != 0).map(|b| *b as char).collect();
+    u64::from_str_radix(s.trim(), 8).unwrap_or(0)
+}
+
+/// First regular file of a tar (ustar/GNU/pax headers skipped).
+pub fn tar_first_file(t: &[u8]) -> Option<(String, Vec<u8>)> {
+    let mut i = 0;
+    let mut long_name: Option<String> = None;
+    while i + 512 <= t.len() {
+        let h = &t[i..i + 512];
+        if h.iter().all(|b| *b == 0) { return None; }
+        let size = octal(&h[124..136]) as usize;
+        let typ = h[156];
+        let data_start = i + 512;
+        let data_end = (data_start + size).min(t.len());
+        let mut name: String = String::from_utf8_lossy(&h[0..100]).trim_end_matches('\0').to_string();
+        if &h[257..262] == b"ustar" {
+            let prefix = String::from_utf8_lossy(&h[345..500]).trim_end_matches('\0').to_string();
+            if !prefix.is_empty() { name = format!("{prefix}/{name}"); }
+        }
+        match typ {
+            b'L' => { long_name = Some(String::from_utf8_lossy(&t[data_start..data_end]).trim_end_matches('\0').to_string()); }
+            b'0' | 0 => return Some((long_name.take().unwrap_or(name), t[data_start..data_end].to_vec())),
+            _ => { long_name = None; }
+        }
+        i = data_start + size.div_ceil(512) * 512;
+    }
+    None
+}
+
+/// A tar holding one file (ustar, mode 0644).
+pub fn tar_single(name: &str, data: &[u8], mtime: u64) -> anyhow::Result<Vec<u8>> {
+    if name.len() > 99 { anyhow::bail!("file name too long"); }
+    let mut h = [0u8; 512];
+    h[..name.len()].copy_from_slice(name.as_bytes());
+    let put = |h: &mut [u8; 512], at: usize, len: usize, v: u64| { let s = format!("{:0w$o}\0", v, w = len - 1); h[at..at + len].copy_from_slice(s.as_bytes()); };
+    put(&mut h, 100, 8, 0o644);
+    put(&mut h, 108, 8, 0);
+    put(&mut h, 116, 8, 0);
+    put(&mut h, 124, 12, data.len() as u64);
+    put(&mut h, 136, 12, mtime);
+    h[148..156].copy_from_slice(b"        ");
+    h[156] = b'0';
+    h[257..263].copy_from_slice(b"ustar\0");
+    h[263..265].copy_from_slice(b"00");
+    let sum: u32 = h.iter().map(|b| *b as u32).sum();
+    let cs = format!("{:06o}\0 ", sum);
+    h[148..156].copy_from_slice(cs.as_bytes());
+    let mut out = h.to_vec();
+    out.extend_from_slice(data);
+    out.resize(out.len().div_ceil(512) * 512, 0);
+    out.extend_from_slice(&[0u8; 1024]);
+    Ok(out)
+}
+
 // ---------------------------------------------------------------- WSL engine
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -1089,6 +1285,21 @@ mod tests {
         assert_eq!(linux_dir("/home/leo/app").unwrap(), "/home/leo/app");
         assert!(linux_dir(&std::env::temp_dir().display().to_string()).unwrap().starts_with("/mnt/"));
         assert!(!safe_arg("a;rm -rf /") && safe_arg("/mnt/c/x/compose.yaml"));
+    }
+
+    #[test]
+    fn tar_and_listing() {
+        let t = tar_single("hello.txt", b"hi there\n", 1700000000).unwrap();
+        assert_eq!(t.len() % 512, 0);
+        assert_eq!(tar_first_file(&t), Some(("hello.txt".to_string(), b"hi there\n".to_vec())));
+        // checksum is what tar readers verify
+        let sum: u32 = t[..512].iter().enumerate().map(|(i, b)| if (148..156).contains(&i) { 32 } else { *b as u32 }).sum();
+        assert_eq!(octal(&t[148..156]) as u32, sum);
+        assert!(tar_single(&"x".repeat(120), b"", 0).is_err());
+        let l = |t: &str| LogLine { err: false, text: t.into() };
+        let e = parse_listing(&[l("regular file|12|1700000000|/etc/hostname"), l("directory|4096|1700000001|/etc/nginx"), l("symbolic link|9|1|/etc/mtab"), LogLine { err: true, text: "find: x: Permission denied".into() }]);
+        assert_eq!(e.iter().map(|x| (x.name.as_str(), x.kind.as_str())).collect::<Vec<_>>(), vec![("nginx", "dir"), ("hostname", "file"), ("mtab", "link")]);
+        assert!(need_path("etc").is_err() && need_path("/etc\nx").is_err() && need_path("/etc/nginx").is_ok());
     }
 
     /// Needs a running engine: cargo test --lib docker::tests::live -- --ignored --nocapture

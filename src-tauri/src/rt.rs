@@ -149,6 +149,16 @@ pub fn write_shims(s: &Settings) -> anyhow::Result<()> {
         want.push(("pip".into(), format!("\"{}\" -m pip %*", py.display())));
         want.push(("pip3".into(), format!("\"{}\" -m pip %*", py.display())));
     }
+    // docker from Windows terminals → the CLI in the WSL distro of the Docker engine (opt-in)
+    if let Some(d) = s.docker_endpoint.strip_prefix("wsl:").filter(|_| s.docker_shim) {
+        let cli = crate::docker::cli_dir(s);
+        if cli.join("docker").is_file() && crate::docker::Endpoint::parse(&s.docker_endpoint).is_some() {
+            let l = crate::docker::wsl_path(&cli);
+            let base = format!("wsl.exe -d {d} -u root --cd \"%CD%\" -e env \"DOCKER_CONFIG={l}\" \"{l}/docker\"");
+            want.push(("docker".into(), format!("{base} %*")));
+            want.push(("docker-compose".into(), format!("{base} compose %*")));
+        }
+    }
     for e in std::fs::read_dir(&sd)?.flatten() {
         let n = e.file_name().to_string_lossy().trim_end_matches(".cmd").to_string();
         if e.path().extension().is_some_and(|x| x == "cmd") && !want.iter().any(|(w, _)| *w == n) { let _ = std::fs::remove_file(e.path()); }
@@ -226,3 +236,6 @@ mod tests {
         assert!(!shims(&s).join("node.cmd").exists());
     }
 }
+
+/// What `where <exe>` finds first (None = the shim, or nothing).
+pub fn path_hit_pub(s: &Settings, exe: &str) -> Option<String> { path_hit(exe, &shims(s)) }

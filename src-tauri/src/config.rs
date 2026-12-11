@@ -88,6 +88,8 @@ pub struct Settings {
     /// Workspaces switched on in Settings → Modules & Plugins ("lamp", "docker").
     /// At least one known module stays on; unknown ids are kept (newer versions).
     pub modules: Vec<String>,
+    /// Write docker / docker-compose shims (Windows terminals use the WSL engine).
+    pub docker_shim: bool,
 }
 
 pub const MODULES: &[&str] = &["lamp", "docker"];
@@ -122,6 +124,7 @@ impl Default for Settings {
             tunnel: Default::default(),
             docker_endpoint: String::new(),
             modules: vec!["lamp".into()],
+            docker_shim: false,
         }
     }
 }
