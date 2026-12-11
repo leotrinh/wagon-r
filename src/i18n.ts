@@ -5,6 +5,9 @@ export const setLang = (l: Lang) => { current = l === "vi" ? "vi" : "en"; docume
 export const t = (s: string): string => (current === "vi" ? VI[s] ?? s : s);
 
 const VI: Record<string, string> = {
+  "buildx missing (needed to build images)": "thiếu buildx (cần để build image)",
+  "Install buildx (about 70 MB)": "Cài buildx (khoảng 70 MB)",
+  "Install (about 170 MB)": "Cài (khoảng 170 MB)",
   "Overview": "Tổng quan",
   "Projects": "Project",
   "Everything healthy": "Mọi thứ ổn",

@@ -866,22 +866,23 @@ function OutputDialog({ title, text, onClose }: { title: string; text: string; o
   );
 }
 
-interface CliState { docker?: string | null; compose?: string | null; dir: string }
+interface CliState { docker?: string | null; compose?: string | null; buildx?: string | null; dir: string }
 
 function CliInstall({ run, busy, onDone }: { run: Run; busy: Record<string, boolean>; onDone?: () => void }) {
   const [st, setSt] = useState<CliState | null>(null);
   const load = useCallback(() => { invoke<CliState>("docker_cli_state").then(setSt).catch(() => {}); }, []);
   useEffect(load, [load]);
   if (!st) return null;
-  const ok = st.docker != null && st.compose != null;
+  const ok = st.docker != null && st.compose != null && st.buildx != null;
+  const some = st.docker != null || st.compose != null;
   return (
     <div style={{ display: "grid", gap: 8 }}>
       <b>{t("Docker CLI + Compose")}</b>
       <span className="muted" style={{ fontSize: 13 }}>{t("Needed for compose up/down. Official Linux builds (download.docker.com, GitHub docker/compose) kept in the Wagon R folder and run inside the WSL distro: nothing is installed in the distro.")}</span>
       <div className="row" style={{ gap: 8 }}>
-        {ok ? <span className="pill good">docker {st.docker || "✓"} · compose {st.compose || "✓"}</span> : <span className="pill warn">{t("Not installed")}</span>}
-        <button className={`btn sm ${ok ? "" : "primary"}`} disabled={busy["dk-cli"]} onClick={async () => { await run("dk-cli", () => invoke<string>("docker_cli_install"), t("Docker CLI + Compose installed")); load(); onDone?.(); }}>
-          {busy["dk-cli"] ? t("Downloading… (about 100 MB)") : ok ? t("Update") : t("Install (about 100 MB)")}</button>
+        {ok ? <span className="pill good">docker {st.docker || "✓"} · compose {st.compose || "✓"} · buildx {st.buildx || "✓"}</span> : <span className="pill warn">{some ? t("buildx missing (needed to build images)") : t("Not installed")}</span>}
+        <button className={`btn sm ${ok ? "" : "primary"}`} disabled={busy["dk-cli"]} onClick={async () => { await run("dk-cli", () => invoke<string>("docker_cli_install", { force: ok }), t("Docker CLI + Compose installed")); load(); onDone?.(); }}>
+          {busy["dk-cli"] ? t("Downloading…") : ok ? t("Update") : some ? t("Install buildx (about 70 MB)") : t("Install (about 170 MB)")}</button>
       </div>
       <span className="muted mono" style={{ fontSize: 11 }}>{st.dir}</span>
     </div>

@@ -708,7 +708,7 @@ pub fn cli_dir(s: &crate::config::Settings) -> std::path::PathBuf { s.home.join(
 pub fn wsl_path(p: &std::path::Path) -> String { host_path(&Endpoint::Wsl(String::new()), &p.display().to_string()) }
 
 #[derive(Debug, Clone, Serialize, Default)]
-pub struct CliState { pub docker: Option<String>, pub compose: Option<String>, pub dir: String }
+pub struct CliState { pub docker: Option<String>, pub compose: Option<String>, pub buildx: Option<String>, pub dir: String }
 
 pub fn cli_state(s: &crate::config::Settings) -> CliState {
     let d = cli_dir(s);
@@ -716,6 +716,7 @@ pub fn cli_state(s: &crate::config::Settings) -> CliState {
     CliState {
         docker: d.join("docker").is_file().then(|| read("docker.version").unwrap_or_default()),
         compose: d.join("cli-plugins").join("docker-compose").is_file().then(|| read("compose.version").unwrap_or_default()),
+        buildx: d.join("cli-plugins").join("docker-buildx").is_file().then(|| read("buildx.version").unwrap_or_default()),
         dir: d.display().to_string(),
     }
 }
@@ -749,13 +750,16 @@ fn sha256_file(p: &std::path::Path) -> anyhow::Result<String> {
 }
 
 /// Downloads docker (CLI) and the compose plugin. Returns "docker X, compose vY".
-pub fn install_cli(s: &crate::config::Settings) -> anyhow::Result<String> {
+pub fn install_cli(s: &crate::config::Settings, force: bool) -> anyhow::Result<String> {
     let c = http()?;
     let dir = cli_dir(s);
     let tmp = dir.join(".tmp");
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(tmp.join("x"))?;
     std::fs::create_dir_all(dir.join("cli-plugins"))?;
+    let have = if force { CliState::default() } else { cli_state(s) };
+    let mut done = vec![];
+    if let Some(v) = have.docker.clone().filter(|v| !v.is_empty()) { done.push(format!("docker {v}")); } else {
     // docker CLI from the static tarball (only docker/docker is kept)
     let idx = c.get("https://download.docker.com/linux/static/stable/x86_64/").send()?.error_for_status()?.text()?;
     let v = latest_static(&idx).ok_or_else(|| anyhow::anyhow!("no docker version found on download.docker.com"))?;
@@ -768,6 +772,9 @@ pub fn install_cli(s: &crate::config::Settings) -> anyhow::Result<String> {
     if !o.status.success() { anyhow::bail!("tar: {}", String::from_utf8_lossy(&o.stderr)); }
     std::fs::copy(tmp.join("x").join("docker").join("docker"), dir.join("docker"))?;
     std::fs::write(dir.join("docker.version"), &v)?;
+    done.push(format!("docker {v}"));
+    }
+    if let Some(v) = have.compose.clone().filter(|v| !v.is_empty()) { done.push(format!("compose {v}")); } else {
     // compose plugin from GitHub releases, checked against its .sha256
     let rel: Value = serde_json::from_str(&c.get("https://api.github.com/repos/docker/compose/releases/latest").send()?.error_for_status()?.text()?)?;
     let tag = rel.get("tag_name").and_then(|x| x.as_str()).ok_or_else(|| anyhow::anyhow!("no compose release"))?.to_string();
@@ -780,8 +787,36 @@ pub fn install_cli(s: &crate::config::Settings) -> anyhow::Result<String> {
     if want.len() != 64 || got != want { anyhow::bail!("compose download checksum mismatch ({got} vs {want})"); }
     std::fs::copy(&bin, dir.join("cli-plugins").join("docker-compose"))?;
     std::fs::write(dir.join("compose.version"), &tag)?;
+    done.push(format!("compose {tag}"));
+    }
+    if let Some(v) = have.buildx.clone().filter(|v| !v.is_empty()) { done.push(format!("buildx {v}")); } else {
+        // buildx plugin (compose build needs it), checked against the release's checksums.txt
+        let rel: Value = serde_json::from_str(&c.get("https://api.github.com/repos/docker/buildx/releases/latest").send()?.error_for_status()?.text()?)?;
+        let tag = rel.get("tag_name").and_then(|x| x.as_str()).ok_or_else(|| anyhow::anyhow!("no buildx release"))?.to_string();
+        let asset = format!("buildx-{tag}.linux-amd64");
+        let sums = c.get(format!("https://github.com/docker/buildx/releases/download/{tag}/checksums.txt")).send()?.error_for_status()?.text()?;
+        let want = checksum_for(&sums, &asset).ok_or_else(|| anyhow::anyhow!("no checksum for {asset}"))?;
+        let bin = tmp.join("docker-buildx");
+        let mut r = c.get(format!("https://github.com/docker/buildx/releases/download/{tag}/{asset}")).send()?.error_for_status()?;
+        std::io::copy(&mut r, &mut std::fs::File::create(&bin)?)?;
+        let got = sha256_file(&bin)?;
+        if got != want { anyhow::bail!("buildx download checksum mismatch ({got} vs {want})"); }
+        std::fs::copy(&bin, dir.join("cli-plugins").join("docker-buildx"))?;
+        std::fs::write(dir.join("buildx.version"), &tag)?;
+        done.push(format!("buildx {tag}"));
+    }
     let _ = std::fs::remove_dir_all(&tmp);
-    Ok(format!("docker {v}, compose {tag}"))
+    Ok(done.join(", "))
+}
+
+/// The sha256 of `name` in a checksums.txt ("<hash>  *name" or "<hash>  name").
+pub fn checksum_for(sums: &str, name: &str) -> Option<String> {
+    sums.lines().find_map(|l| {
+        let mut it = l.split_whitespace();
+        let h = it.next()?;
+        let n = it.next()?.trim_start_matches('*');
+        (n == name && h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit())).then(|| h.to_ascii_lowercase())
+    })
 }
 
 pub const COMPOSE_FILES: &[&str] = &["compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"];
@@ -812,7 +847,10 @@ pub fn compose(s: &crate::config::Settings, ep: &Endpoint, dir: &str, files: &st
         "restart" => &["restart"],
         "stop" => &["stop"],
         "start" => &["start"],
-        "build" => &["up", "-d", "--build", "--remove-orphans"],
+        "build" => {
+            if cli_state(s).buildx.is_none() { anyhow::bail!("compose-missing: building an image needs the buildx plugin"); }
+            &["up", "-d", "--build", "--remove-orphans"]
+        }
         _ => anyhow::bail!("unknown compose action {action}"),
     };
     let ldir = linux_dir(dir)?;
@@ -1470,6 +1508,14 @@ mod tests {
         assert_eq!(linux_dir("/home/leo/app").unwrap(), "/home/leo/app");
         assert!(linux_dir(&std::env::temp_dir().display().to_string()).unwrap().starts_with("/mnt/"));
         assert!(!safe_arg("a;rm -rf /") && safe_arg("/mnt/c/x/compose.yaml"));
+    }
+
+    #[test]
+    fn checksums_txt() {
+        let h = "a".repeat(64);
+        let sums = format!("{h}  *buildx-v0.39.1.linux-amd64\n{}  buildx-v0.39.1.linux-arm64\n", "b".repeat(64));
+        assert_eq!(checksum_for(&sums, "buildx-v0.39.1.linux-amd64"), Some(h));
+        assert_eq!(checksum_for(&sums, "buildx-v0.39.1.darwin"), None);
     }
 
     #[test]

@@ -218,9 +218,9 @@ async fn docker_cli_state(app: tauri::AppHandle) -> R<docker::CliState> {
 }
 
 #[tauri::command]
-async fn docker_cli_install(app: tauri::AppHandle) -> R<String> {
+async fn docker_cli_install(app: tauri::AppHandle, force: Option<bool>) -> R<String> {
     let s = app.state::<App>().settings.lock().unwrap().clone();
-    blocking(move || docker::install_cli(&s)).await
+    blocking(move || docker::install_cli(&s, force.unwrap_or(false))).await
 }
 
 /// `docker compose <action>` for a folder (Compose up dialog) or a running project (its labels).
