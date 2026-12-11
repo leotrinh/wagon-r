@@ -1089,6 +1089,80 @@ function ShellCard({ run, busy }: { run: Run; busy: Record<string, boolean> }) {
   );
 }
 
+interface ImportItem { name: string; project: string; anonymous: boolean; size: number; created: string; on_target: boolean; target_size: number }
+interface ImportScan { installed: boolean; running: boolean; images: number; containers: number; items: ImportItem[] }
+interface Copied { name: string; files: number; fingerprint: string; same: boolean; skipped: boolean; note: string }
+type ImportRes = { ok: boolean; text: string };
+
+/** Copy named volumes out of Docker Desktop into the WSL engine (Docker Desktop is only read). */
+function ImportCard({ run, busy }: { run: Run; busy: Record<string, boolean> }) {
+  const [scan, setScan] = useState<ImportScan | null>(null);
+  const [err, setErr] = useState("");
+  const [sel, setSel] = useState<Record<string, boolean>>({});
+  const [res, setRes] = useState<Record<string, ImportRes>>({});
+  const [now, setNow] = useState("");
+  const [ask, setAsk] = useState<Ask>(null);
+  const doScan = async () => {
+    setErr("");
+    try {
+      const r = await invoke<ImportScan>("docker_import_scan");
+      setScan(r);
+      setSel(Object.fromEntries(r.items.map((i) => [i.name, !i.anonymous && !i.on_target])));
+    } catch (e) { setErr(String(e)); }
+  };
+  const picked = scan ? scan.items.filter((i) => sel[i.name]) : [];
+  const total = picked.reduce((a, i) => a + Math.max(0, i.size), 0);
+  const copyAll = async () => {
+    for (const i of picked) {
+      setNow(i.name);
+      try {
+        const c = await invoke<Copied>("docker_import_volume", { name: i.name });
+        setRes((r) => ({ ...r, [i.name]: { ok: c.same, text: c.skipped ? t("already there") : c.same ? `✓ ${c.files} ${t("files, check OK")}` : c.note } }));
+      } catch (e) {
+        setRes((r) => ({ ...r, [i.name]: { ok: false, text: String(e) } }));
+      }
+    }
+    setNow("");
+    doScan();
+  };
+  const done = Object.values(res).filter((r) => r.ok).length;
+  return (
+    <div style={{ display: "grid", gap: 10 }}>
+      <b>{t("Import from Docker Desktop")}</b>
+      <span className="muted" style={{ fontSize: 13 }}>{t("Copies volumes (your databases and uploads) from Docker Desktop into this engine, with the same names and compose labels, so compose up in the project folder finds its data again. Docker Desktop is only read: nothing there is deleted.")}</span>
+      <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+        <button className="btn sm" disabled={!!now} onClick={doScan}>{scan ? t("Scan again") : t("Scan Docker Desktop")}</button>
+        {scan && scan.installed && !scan.running && <button className="btn sm primary" onClick={() => run("dk-dd", () => invoke("docker_import_start_dd"), t("Docker Desktop is starting: press Scan again in a moment"))}>{t("Start Docker Desktop")}</button>}
+        {scan && scan.items.length > 0 && <button className="btn sm primary" disabled={!!now || picked.length === 0} onClick={() => setAsk({ title: t("Copy volumes?"), body: <>{picked.length} {t("volumes")} · {fmtBytes(total)}. {t("Existing volumes with other data are never overwritten.")}</>, ok: t("Copy"), danger: false, onOk: copyAll })}>{now ? `${t("Copying")} ${now}…` : `${t("Copy selected")} (${picked.length})`}</button>}
+        {scan?.running && done > 0 && !now && <button className="btn sm ghost" disabled={busy["dk-imp-clean"]} onClick={() => run("dk-imp-clean", () => invoke("docker_import_cleanup"), t("Helper image removed from Docker Desktop"))}>{t("Remove helper image from Docker Desktop")}</button>}
+      </div>
+      {err && <div className="msg err">{err.replace(/^wsl-needed: /, "")}</div>}
+      {scan && !scan.installed && <span className="muted">{t("Docker Desktop is not installed on this PC.")}</span>}
+      {scan && scan.installed && !scan.running && <span className="muted">{t("Docker Desktop is not running. Start it to read its data.")}</span>}
+      {scan && scan.running && <>
+        <span className="muted" style={{ fontSize: 13 }}>{scan.items.length} {t("volumes")} · {scan.images} {t("images")} · {scan.containers} {t("containers")} {t("in Docker Desktop")}{done ? ` · ${done} ${t("copied")}` : ""}</span>
+        {scan.items.length > 0 && <div className="table-wrap" style={{ maxHeight: 360 }}><table className="tbl">
+          <thead><tr><th><input type="checkbox" checked={picked.length === scan.items.length} onChange={(e) => setSel(Object.fromEntries(scan.items.map((i) => [i.name, e.target.checked])))} /></th><th>{t("Volume")}</th><th>{t("Project")}</th><th className="num">{t("Size")}</th><th>{t("Here")}</th><th>{t("Result")}</th></tr></thead>
+          <tbody>{scan.items.map((i) => {
+            const r = res[i.name];
+            return (
+              <tr key={i.name}>
+                <td><input type="checkbox" checked={!!sel[i.name]} disabled={!!now} onChange={(e) => setSel({ ...sel, [i.name]: e.target.checked })} /></td>
+                <td className="mono" title={i.name}>{i.anonymous ? `${i.name.slice(0, 12)}… (${t("anonymous")})` : i.name}</td>
+                <td>{i.project}</td>
+                <td className="num">{i.size >= 0 ? fmtBytes(i.size) : "?"}</td>
+                <td>{i.on_target ? <span className="pill">{i.target_size > 0 ? fmtBytes(i.target_size) : t("empty")}</span> : ""}</td>
+                <td style={{ fontSize: 12 }} className={r ? (r.ok ? "" : "err") : ""}>{now === i.name ? t("copying…") : r ? r.text : ""}</td>
+              </tr>
+            );
+          })}</tbody>
+        </table></div>}
+      </>}
+      {ask && <Confirm {...ask} onClose={() => setAsk(null)} />}
+    </div>
+  );
+}
+
 function EngineView({ st, o, run, busy }: { st: DockerState; o: Overview; run: Run; busy: Record<string, boolean> }) {
   const [ask, setAsk] = useState<Ask>(null);
   const e = o.engine;
@@ -1111,6 +1185,7 @@ function EngineView({ st, o, run, busy }: { st: DockerState; o: Overview; run: R
       </div>
       {wsl && <div className="card" style={{ padding: 16 }}><CliInstall run={run} busy={busy} /></div>}
       {wsl && <div className="card" style={{ padding: 16 }}><ShellCard run={run} busy={busy} /></div>}
+      {wsl && <div className="card" style={{ padding: 16 }}><ImportCard run={run} busy={busy} /></div>}
       <div className="card" style={{ padding: 16, display: "grid", gap: 10 }}>
         <b>{t("Clean up")}</b>
         <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>

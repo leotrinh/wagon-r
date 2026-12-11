@@ -71,7 +71,7 @@ impl Resp {
         if self.body.is_empty() { return Ok(Value::Null); }
         Ok(serde_json::from_slice(&self.body)?)
     }
-    fn ok(self) -> anyhow::Result<Resp> {
+    pub fn ok(self) -> anyhow::Result<Resp> {
         if (200..300).contains(&self.status) || self.status == 304 { return Ok(self); }
         let msg = serde_json::from_slice::<Value>(&self.body).ok()
             .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(String::from))

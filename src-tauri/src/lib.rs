@@ -5,6 +5,7 @@ pub mod config;
 pub mod dbimport;
 pub mod discovery;
 pub mod docker;
+pub mod dockerimport;
 pub mod downloader;
 pub mod logs;
 pub mod rt;
@@ -229,6 +230,34 @@ async fn docker_compose(app: tauri::AppHandle, dir: String, files: String, proje
     let s = app.state::<App>().settings.lock().unwrap().clone();
     blocking(move || docker::compose(&s, &docker_ep(&app)?, &dir, &files, &project, &action)).await
 }
+
+/// Import from Docker Desktop: target must be the WSL engine.
+fn import_target(app: &tauri::AppHandle) -> anyhow::Result<docker::Endpoint> {
+    let ep = docker_ep(app)?;
+    if !matches!(ep, docker::Endpoint::Wsl(_)) { anyhow::bail!("wsl-needed: choose the Docker engine in WSL first (Engine page), then import"); }
+    Ok(ep)
+}
+
+#[tauri::command]
+async fn docker_import_scan(app: tauri::AppHandle) -> R<dockerimport::Scan> {
+    blocking(move || {
+        let s = dockerimport::Scan { installed: dockerimport::dd_cli().is_some(), running: dockerimport::dd_running(), ..Default::default() };
+        if !s.installed || !s.running { return Ok(s); }
+        dockerimport::scan(&import_target(&app)?)
+    }).await
+}
+
+#[tauri::command]
+async fn docker_import_volume(app: tauri::AppHandle, name: String) -> R<dockerimport::Copied> {
+    let s = app.state::<App>().settings.lock().unwrap().clone();
+    blocking(move || dockerimport::copy_volume(&s, &import_target(&app)?, &name)).await
+}
+
+#[tauri::command]
+fn docker_import_start_dd() -> R<()> { dockerimport::start_dd().map_err(e) }
+
+#[tauri::command]
+async fn docker_import_cleanup() -> R<()> { blocking(dockerimport::cleanup).await }
 
 #[tauri::command]
 fn docker_find_compose(dir: String) -> Option<String> { docker::find_compose_file(dir.trim()) }
@@ -1169,7 +1198,7 @@ pub fn run() {
             sync_hosts, log_list, log_tail, log_clear, catalog, download, open_path, config_test,
             install_missing, missing, ssl_status, ssl_enable, ssl_disable, autostart_get, autostart_set,
             import_inspect, import_run, create_site, list_dbs, open_db, move_legacy, set_home, open_url, site_probe, open_terminal, open_editor, site_link, site_delete, site_aliases, set_tld, metrics, rt_state, rt_available, rt_install, rt_use, rt_remove, rt_add_path, mysql_sources, mysql_source_dbs, mysql_import, kill_pid, reset_reserved_ports, port_check_deep, stop_win_service, reveal_path, list_listeners, tunnel_status, tunnel_verify, site_share, site_unshare, php_exts, php_ext_set, php_ext_install, conf_get, conf_save,
-            docker_overview, docker_action, docker_project, docker_logs, docker_inspect, docker_stats, docker_remove, docker_prune, docker_wsl_check, docker_wsl_engine, docker_set_endpoint, set_module, docker_pull, docker_run, docker_cli_state, docker_cli_install, docker_compose, docker_find_compose,
+            docker_overview, docker_action, docker_project, docker_logs, docker_inspect, docker_stats, docker_remove, docker_prune, docker_wsl_check, docker_wsl_engine, docker_set_endpoint, set_module, docker_pull, docker_run, docker_cli_state, docker_cli_install, docker_compose, docker_find_compose, docker_import_scan, docker_import_volume, docker_import_start_dd, docker_import_cleanup,
             docker_exec, docker_shell, docker_ls, docker_cat, docker_download, docker_upload, docker_shell_state, docker_shell_set,
             docker_projects, docker_project_create, docker_project_forget, docker_project_file, docker_project_save, docker_numbers
         ])
