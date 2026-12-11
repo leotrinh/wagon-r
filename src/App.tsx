@@ -8,6 +8,7 @@ import { listen } from "@tauri-apps/api/event";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { t, setLang, type Lang } from "./i18n";
+import { DockerWorkspace, ModulesSettings, ErrorBoundary, DOCKER_TABS, WS_ICON, type DockerTab } from "./docker";
 
 type Kind = "apache" | "nginx" | "php" | "mysql" | "postgres" | "mongodb" | "redis" | "mailpit";
 type State = "stopped" | "running" | "error" | "missing";
@@ -24,6 +25,7 @@ interface Settings {
   versions: Record<Kind, string | null>; start_all: string[]; theme: string;
   ssl: boolean; auto_hosts?: boolean; aliases?: Record<string, string[]>; start_all_on_launch: boolean; close_to_tray: boolean; lang: string;
   php_ini: Record<string, string>; php_ext?: string[] | null;
+  modules?: string[]; docker_endpoint?: string;
 }
 interface Snapshot { settings: Settings; home: string; www: string; services: Status[]; installs: Install[]; sites: Site[]; legacy?: string | null; home_source: "env" | "portable" | "pointer" | "unset"; suggested_home: string; pointer_file: string }
 interface Entry { kind: Kind; version: string; url: string; note?: string }
@@ -100,6 +102,14 @@ export default function App() {
 
   const [collapsed, setCollapsedS] = useState(() => localStorage.getItem("wagonr-side") === "1");
   const setCollapsed = (v: boolean) => { setCollapsedS(v); localStorage.setItem("wagonr-side", v ? "1" : "0"); };
+  const [wsSaved, setWsSaved] = useState(() => localStorage.getItem("wagonr-ws") ?? "lamp");
+  const [dtab, setDtabS] = useState<DockerTab>(() => (DOCKER_TABS.some(([k]) => k === localStorage.getItem("wagonr-dtab")) ? localStorage.getItem("wagonr-dtab") as DockerTab : "containers"));
+  const known = (snap?.settings.modules ?? ["lamp"]).filter((m) => m === "lamp" || m === "docker");
+  const mods = known.length ? known : ["lamp"];
+  // the saved workspace may have been switched off: fall back to the first one that is on
+  const ws = mods.includes(wsSaved) ? wsSaved : mods[0];
+  const pickWs = (w: string) => { setWsSaved(w); localStorage.setItem("wagonr-ws", w); };
+  const setDtab = (d: DockerTab) => { setDtabS(d); localStorage.setItem("wagonr-dtab", d); };
   const anyBusy = Object.values(busy).some(Boolean);
   if (tab === "settings" && snap) return (
     <>
@@ -109,6 +119,16 @@ export default function App() {
     </>
   );
   return (
+    <div className="app-wrap">
+    {mods.length > 1 && (
+      <div className="ws-bar" role="tablist" aria-label={t("Workspaces")}>
+        {mods.map((m) => (
+          <button key={m} role="tab" aria-selected={ws === m} className={ws === m ? "on" : ""} onClick={() => pickWs(m)}>
+            <Icon d={WS_ICON[m]} /><span>{m === "lamp" ? t("LAMP · Web stack") : "Docker"}</span>
+          </button>
+        ))}
+      </div>
+    )}
     <div className={`shell ${collapsed ? "collapsed" : ""}`}>
       <aside className="side">
         <div className="brand">
@@ -118,7 +138,12 @@ export default function App() {
         <button className="nav collapse-btn" onClick={() => setCollapsed(!collapsed)} title={collapsed ? t("Expand sidebar") : t("Collapse sidebar")} aria-label={collapsed ? t("Expand sidebar") : t("Collapse sidebar")}>
           <Icon d={collapsed ? "M9 6l6 6-6 6" : "M15 6l-6 6 6 6"} /><span className="label">{t("Collapse sidebar")}</span>
         </button>
-        {(Object.keys(ICONS) as Tab[]).filter((k) => k !== "settings").map((k) => (
+        {ws === "docker" && DOCKER_TABS.map(([k, label, d]) => (
+          <button key={k} className={`nav ${dtab === k ? "active" : ""}`} onClick={() => setDtab(k)} aria-current={dtab === k} title={t(label)}>
+            <Icon d={d} /><span className="label">{t(label)}</span>
+          </button>
+        ))}
+        {ws === "lamp" && (Object.keys(ICONS) as Tab[]).filter((k) => k !== "settings").map((k) => (
           <button key={k} className={`nav ${tab === k ? "active" : ""}`} onClick={() => setTab(k)} aria-current={tab === k} title={t(k === "downloads" ? "Packages" : k[0].toUpperCase() + k.slice(1))}>
             <Icon d={ICONS[k]} /><span className="label">{t(k === "downloads" ? "Packages" : k[0].toUpperCase() + k.slice(1))}</span>
           </button>
@@ -139,8 +164,13 @@ export default function App() {
           <div className="mono label" style={{ paddingLeft: 8 }}>v<span data-app-version>{APP_VERSION}</span> · MIT</div>
         </div>
       </aside>
-      <main className={`main ${tab === "sites" ? "pin" : ""}`}>
-        {!snap ? <div className="empty">{t("Loading…")}</div> : (
+      <main className={`main ${(ws === "lamp" && tab === "sites") || ws === "docker" ? "pin" : ""}`}>
+        {!snap ? <div className="empty">{t("Loading…")}</div> : ws === "docker" ? (
+          <>
+            <UpdatePrompt />
+            <ErrorBoundary label="Docker"><DockerWorkspace tab={dtab} run={run} busy={busy} /></ErrorBoundary>
+          </>
+        ) : (
           <>
             <UpdatePrompt />
             {tab === "dashboard" && <Services view="dashboard" snap={snap} busy={busy} anyBusy={anyBusy} run={run} />}
@@ -155,8 +185,9 @@ export default function App() {
         )}
       </main>
       {about && <About onClose={() => setAbout(false)} />}
-      {snap?.home_source === "unset" && <FirstRunHome snap={snap} run={run} busy={busy} />}
+      {snap?.home_source === "unset" && mods.includes("lamp") && <FirstRunHome snap={snap} run={run} busy={busy} />}
       {toast && <div className={`toast ${toast.ok ? "ok" : ""}`} role="status" onClick={() => setToast(null)}>{toast.text}</div>}
+    </div>
     </div>
   );
 }
@@ -1448,6 +1479,7 @@ function SettingsPage({ snap, run, busy, onBack, onAbout }: { snap: Snapshot; ru
     ["general", "General", "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-2.9 1.2V21a2 2 0 1 1-4 0v-.1A1.7 1.7 0 0 0 7 19.4l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1A1.7 1.7 0 0 0 3 13.7H3a2 2 0 1 1 0-4h.1A1.7 1.7 0 0 0 4.6 7l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1A1.7 1.7 0 0 0 10.3 3V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 2.9 1.2l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0 1.2 2.9H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"],
     ["ports", "Ports", "M4 12h16M4 6h16M4 18h10"],
     ["tunnel", "Cloudflare Tunnel", "M7 18a5 5 0 1 1 .9-9.9A6 6 0 0 1 19 10a4 4 0 0 1-1 8z"],
+    ["modules", "Modules & Plugins", "M12 3l8 4.5v9L12 21l-8-4.5v-9zM12 12l8-4.5M12 12v9M12 12L4 7.5"],
   ];
   useEffect(() => { const k = (e: KeyboardEvent) => e.key === "Escape" && onBack(); window.addEventListener("keydown", k); return () => window.removeEventListener("keydown", k); }, []);
   return (
@@ -1468,7 +1500,8 @@ function SettingsPage({ snap, run, busy, onBack, onAbout }: { snap: Snapshot; ru
         </div>
       </aside>
       <main className="main">
-        {sec === "tunnel" ? <TunnelSettings snap={snap} run={run} busy={busy} /> : <SettingsView key={sec} snap={snap} run={run} section={sec} />}
+        {sec === "modules" ? <ModulesSettings modules={snap.settings.modules ?? ["lamp"]} anyRunning={snap.services.some((s) => s.state === "running")} run={run} busy={busy} />
+          : sec === "tunnel" ? <TunnelSettings snap={snap} run={run} busy={busy} /> : <SettingsView key={sec} snap={snap} run={run} section={sec} />}
       </main>
     </div>
   );
