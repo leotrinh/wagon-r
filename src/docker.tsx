@@ -5,9 +5,12 @@ import { invoke } from "@tauri-apps/api/core";
 import { t } from "./i18n";
 
 export type Run = (key: string, fn: () => Promise<unknown>, okText?: string) => Promise<unknown>;
-export type DockerTab = "containers" | "images" | "volumes" | "networks" | "engine";
+export type DockerTab = "overview" | "projects" | "containers" | "images" | "volumes" | "networks" | "engine";
+const BOX = "M3 7l9-4 9 4-9 4zM3 7v10l9 4 9-4V7M12 11v10";
 export const DOCKER_TABS: [DockerTab, string, string][] = [
-  ["containers", "Containers", "M3 7l9-4 9 4-9 4zM3 7v10l9 4 9-4V7M12 11v10"],
+  ["overview", "Overview", "M4 13h6V4H4zM14 20h6v-9h-6zM14 8h6V4h-6zM4 20h6v-3H4z"],
+  ["projects", "Projects", "M12 3l8 4.5v9L12 21l-8-4.5v-9zM12 12l8-4.5M12 12v9M12 12L4 7.5"],
+  ["containers", "Containers", BOX],
   ["images", "Images", "M4 5h16v14H4zM4 15l4-4 4 4 3-3 5 5M15 9v0"],
   ["volumes", "Volumes", "M4 6c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3zM4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"],
   ["networks", "Networks", "M12 3v6M12 15v6M5 12h14M6 6l12 12M18 6L6 18"],
@@ -15,7 +18,7 @@ export const DOCKER_TABS: [DockerTab, string, string][] = [
 ];
 export const WS_ICON: Record<string, string> = {
   lamp: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM3 12h18M12 3c3 3.5 3 14.5 0 18M12 3c-3 3.5-3 14.5 0 18",
-  docker: DOCKER_TABS[0][2],
+  docker: BOX,
 };
 
 const I = ({ d, s = 16 }: { d: string; s?: number }) => (
@@ -115,7 +118,7 @@ function useDocker() {
   return { st, load };
 }
 
-export function DockerWorkspace({ tab, run, busy }: { tab: DockerTab; run: Run; busy: Record<string, boolean> }) {
+export function DockerWorkspace({ tab, run, busy, home, onNav }: { tab: DockerTab; run: Run; busy: Record<string, boolean>; home: string; onNav: (t: DockerTab) => void }) {
   const { st, load } = useDocker();
   const act = async (key: string, fn: () => Promise<unknown>, okText?: string) => { const r = await run(key, fn, okText); load(); return r; };
   if (!st) return <div className="dk-root"><div className="empty">{t("Looking for a Docker engine…")}</div></div>;
@@ -124,6 +127,8 @@ export function DockerWorkspace({ tab, run, busy }: { tab: DockerTab; run: Run; 
     <div className="dk-root">
       {!o ? <EngineSetup st={st} run={act} busy={busy} reload={load} /> : (
         <ErrorBoundary label="Docker">
+          {tab === "overview" && <OverviewView o={o} onNav={onNav} />}
+          {tab === "projects" && <Projects o={o} run={act} busy={busy} home={home} />}
           {tab === "containers" && <Containers o={o} run={act} busy={busy} />}
           {tab === "images" && <Images o={o} run={act} busy={busy} />}
           {tab === "volumes" && <Volumes o={o} run={act} busy={busy} />}
@@ -131,6 +136,276 @@ export function DockerWorkspace({ tab, run, busy }: { tab: DockerTab; run: Run; 
           {tab === "engine" && <EngineView st={st} o={o} run={act} busy={busy} />}
         </ErrorBoundary>
       )}
+    </div>
+  );
+}
+
+// ------------------------------------------------------------------ overview
+interface ProjectInfo { name: string; dir: string; files: string; status: string; running: number; total: number; unhealthy: number; created: number; registered: boolean; compose_file?: string | null }
+interface DiskUse { images: number; containers: number; volumes: number; build_cache: number }
+interface VmStats { mem_total: number; mem_avail: number; cpu: number; disk_total: number; disk_used: number }
+
+function useProjects(o: Overview) {
+  const [list, setList] = useState<ProjectInfo[] | null>(null);
+  const load = useCallback(() => { invoke<ProjectInfo[]>("docker_projects").then(setList).catch(() => setList([])); }, []);
+  // containers change → project status changes
+  const sig = o.containers.map((c) => c.id + c.state + c.status).join("|");
+  useEffect(load, [load, sig]);
+  return { list, load };
+}
+
+const PSTATE: Record<string, [string, string]> = { running: ["running", "Running"], partial: ["busy", "Partly running"], stopped: ["", "Stopped"], empty: ["", "Not created yet"] };
+
+function Bar({ pct, warn = 80, bad = 92 }: { pct: number; warn?: number; bad?: number }) {
+  const c = pct >= bad ? "var(--err)" : pct >= warn ? "var(--warn)" : "var(--accent)";
+  return <div className="bar"><span style={{ width: `${Math.min(100, Math.max(0, pct))}%`, background: c }} /></div>;
+}
+
+function OverviewView({ o, onNav }: { o: Overview; onNav: (t: DockerTab) => void }) {
+  const { list } = useProjects(o);
+  const [n, setN] = useState<{ df?: DiskUse | null; vm?: VmStats | null } | null>(null);
+  useEffect(() => {
+    let alive = true;
+    const tick = () => invoke<{ df?: DiskUse; vm?: VmStats }>("docker_numbers").then((x) => alive && setN(x)).catch(() => {});
+    tick();
+    const id = setInterval(() => { if (!document.hidden) tick(); }, 10000);
+    return () => { alive = false; clearInterval(id); };
+  }, []);
+  const running = o.containers.filter((c) => c.state === "running").length;
+  const unhealthy = o.containers.filter((c) => /unhealthy/i.test(c.status));
+  const failed = o.containers.filter((c) => /Exited \((?!0\))/.test(c.status) || c.state === "dead");
+  const projRun = (list ?? []).filter((p) => p.running > 0).length;
+  const imgSize = o.images.reduce((a, i) => a + i.size, 0);
+  const vm = n?.vm;
+  const memUsed = vm ? vm.mem_total - vm.mem_avail : 0;
+  const df = n?.df;
+  const healthy = !unhealthy.length && !failed.length;
+  return (
+    <>
+      <div className="head dk-head"><div><h1>{t("Overview")}</h1><p>Docker {o.engine.version} · <span className="mono">{o.engine.endpoint}</span> · {o.engine.os}</p></div>
+        <span className={`pill ${healthy ? "good" : "bad"}`}>{healthy ? t("Everything healthy") : `${unhealthy.length + failed.length} ${t("need attention")}`}</span></div>
+      <div className="dk-kpis">
+        <button className="dk-kpi dk-kpib" onClick={() => onNav("containers")}><span>{t("Containers")}</span><b>{running}<small className="muted">/{o.containers.length}</small></b><small className="muted">{t("running")}</small></button>
+        <button className="dk-kpi dk-kpib" onClick={() => onNav("projects")}><span>{t("Projects")}</span><b>{list ? projRun : "…"}<small className="muted">/{list?.length ?? "…"}</small></b><small className="muted">{t("running")}</small></button>
+        <div className="dk-kpi"><span>{t("Health")}</span><b style={{ color: unhealthy.length ? "var(--err)" : "var(--accent)" }}>{unhealthy.length ? unhealthy.length : "✓"}</b><small className="muted">{unhealthy.length ? t("unhealthy") : t("no unhealthy container")}</small></div>
+        <button className="dk-kpi dk-kpib" onClick={() => onNav("images")}><span>{t("Images")}</span><b>{o.images.length}</b><small className="muted">{fmtBytes(imgSize)}</small></button>
+        <button className="dk-kpi dk-kpib" onClick={() => onNav("volumes")}><span>{t("Volumes")}</span><b>{o.volumes.length}</b><small className="muted">{df ? fmtBytes(df.volumes) : ""}</small></button>
+      </div>
+      <div className="dk-ovgrid">
+        <div className="card dk-ovcard">
+          <b>{t("Resources")}</b>
+          {vm ? <>
+            <div className="dk-res"><span>CPU</span><Bar pct={vm.cpu} /><b>{vm.cpu.toFixed(1)}%</b></div>
+            <div className="dk-res"><span>RAM</span><Bar pct={vm.mem_total ? (memUsed / vm.mem_total) * 100 : 0} /><b>{fmtBytes(memUsed)} / {fmtBytes(vm.mem_total)}</b></div>
+            <div className="dk-res"><span>{t("Disk")}</span><Bar pct={vm.disk_total ? (vm.disk_used / vm.disk_total) * 100 : 0} /><b>{fmtBytes(vm.disk_used)} / {fmtBytes(vm.disk_total)}</b></div>
+            <small className="muted">{t("Of the WSL distro that runs Docker (it shares the machine with Windows).")}</small>
+          </> : <span className="muted" style={{ fontSize: 13 }}>{n ? `${o.engine.cpus} CPU · ${fmtBytes(o.engine.mem)} RAM` : t("Measuring…")}</span>}
+        </div>
+        <div className="card dk-ovcard">
+          <b>{t("Space used by Docker")}</b>
+          {df ? <>
+            {([["Images", df.images], ["Containers", df.containers], ["Volumes", df.volumes], ["Build cache", df.build_cache]] as [string, number][]).map(([k, v]) => (
+              <div key={k} className="dk-res"><span>{t(k)}</span><Bar pct={(v / Math.max(1, df.images + df.containers + df.volumes + df.build_cache)) * 100} warn={101} bad={101} /><b>{fmtBytes(v)}</b></div>
+            ))}
+          </> : <span className="muted">{t("Measuring…")}</span>}
+        </div>
+        <div className="card dk-ovcard">
+          <div className="row" style={{ justifyContent: "space-between" }}><b>{t("Projects")}</b><button className="btn sm" onClick={() => onNav("projects")}>{t("Manage")} →</button></div>
+          {!list ? <span className="muted">{t("Loading…")}</span> : !list.length ? <span className="muted" style={{ fontSize: 13 }}>{t("No project yet. Create one in Projects.")}</span> : list.slice(0, 8).map((p) => (
+            <div key={p.name} className="dk-ovrow"><span className={`dot ${PSTATE[p.status]?.[0] ?? ""}`} /><span className="mono">{p.name}</span><span className="muted" style={{ marginLeft: "auto", fontSize: 12 }}>{p.running}/{p.total}</span></div>
+          ))}
+        </div>
+        <div className="card dk-ovcard">
+          <b>{t("Needs attention")}</b>
+          {healthy ? <span className="muted" style={{ fontSize: 13 }}>{t("No unhealthy or crashed container.")}</span> : [...unhealthy, ...failed].map((c) => (
+            <div key={c.id} className="dk-ovrow"><span className="dot error" /><span className="mono">{c.name}</span><span className="muted" style={{ marginLeft: "auto", fontSize: 12 }}>{c.status}</span></div>
+          ))}
+        </div>
+      </div>
+    </>
+  );
+}
+
+// ------------------------------------------------------------------ projects
+const TPL_COMPOSE = `services:
+  web:
+    image: nginx:alpine
+    ports:
+      - "8088:80"
+    volumes:
+      - ./html:/usr/share/nginx/html:ro
+    restart: unless-stopped
+`;
+const TPL_COMPOSE_BUILD = `services:
+  app:
+    build: .
+    ports:
+      - "3000:3000"
+    restart: unless-stopped
+`;
+const TPL_DOCKERFILE = `FROM node:22-alpine
+WORKDIR /app
+COPY . .
+RUN npm install --omit=dev || true
+EXPOSE 3000
+CMD ["node", "server.js"]
+`;
+
+function Projects({ o, run, busy, home }: { o: Overview; run: Run; busy: Record<string, boolean>; home: string }) {
+  const { list, load } = useProjects(o);
+  const [q, setQ] = useState("");
+  const [create, setCreate] = useState(false);
+  const [editing, setEditing] = useState<ProjectInfo | null>(null);
+  const [out, setOut] = useState<{ title: string; text: string } | null>(null);
+  const [needCli, setNeedCli] = useState(false);
+  const [ask, setAsk] = useState<Ask>(null);
+  const wsl = o.engine.endpoint.startsWith("wsl:");
+  const compose = (p: ProjectInfo, action: string) => run(`dkp-${p.name}`, async () => {
+    try {
+      const text = await invoke<string>("docker_compose", { dir: p.dir, files: p.registered ? "" : p.files, project: p.name, action });
+      setOut({ title: `compose ${action} · ${p.name}`, text: text || t("Done") });
+    } catch (e) { if (String(e).includes("compose-missing")) { setNeedCli(true); return; } throw e; }
+    load();
+  });
+  const ql = q.trim().toLowerCase();
+  const rows = (list ?? []).filter((p) => !ql || `${p.name} ${p.dir}`.toLowerCase().includes(ql));
+  return (
+    <>
+      <div className="head dk-head">
+        <div><h1>{t("Projects")}</h1><p>{t("A project is a folder with a docker-compose file. Wagon R starts, stops and edits it for you.")}</p></div>
+        <span className="row" style={{ gap: 6 }}>
+          <input className="dk-inp" placeholder={t("Search")} value={q} onChange={(e) => setQ(e.target.value)} />
+          <button className="btn primary" onClick={() => setCreate(true)}>＋ {t("Create")}</button>
+        </span>
+      </div>
+      {!wsl && <div className="msg warn">{t("Starting projects needs the WSL engine (Engine page). The list still works.")}</div>}
+      <TableCard>
+        <table className="sites2"><thead><tr><th style={{ width: 28 }} /><th>{t("Name")}</th><th>{t("Path")}</th><th>{t("Containers")}</th><th>{t("Created")}</th><th /></tr></thead>
+          <tbody>{rows.map((p) => {
+            const b = busy[`dkp-${p.name}`];
+            const canRun = wsl && !!p.dir && (p.compose_file || p.files);
+            return (
+              <tr key={p.name}>
+                <td><span className={`dot ${b ? "busy" : PSTATE[p.status]?.[0] ?? ""}`} title={t(PSTATE[p.status]?.[1] ?? p.status)} /></td>
+                <td><b className="mono">{p.name}</b>{p.unhealthy > 0 && <span className="pill bad" style={{ marginLeft: 6 }}>{p.unhealthy} {t("unhealthy")}</span>}{!p.registered && <span className="muted" style={{ fontSize: 11, marginLeft: 6 }} title={t("Found on running containers; not added in Wagon R")}>{t("found")}</span>}</td>
+                <td className="mono muted" style={{ fontSize: 12, wordBreak: "break-all" }}>{p.dir || "—"}</td>
+                <td>{p.running}/{p.total}</td>
+                <td className="muted" style={{ whiteSpace: "nowrap" }}>{p.created ? new Date(p.created * 1000).toLocaleString([], { dateStyle: "short", timeStyle: "short" }) : "—"}</td>
+                <td><span className="dk-acts">
+                  <button title={t("Start (compose up)")} disabled={!canRun || b} onClick={() => compose(p, "up")}><I d={P.play} s={14} /></button>
+                  <button title={t("Stop")} disabled={!canRun || b || !p.running} onClick={() => compose(p, "stop")}><I d={P.stop} s={14} /></button>
+                  <button title={t("Restart")} disabled={!canRun || b || !p.running} onClick={() => compose(p, "restart")}><I d={P.restart} s={14} /></button>
+                  <button title={t("Edit files")} disabled={!p.dir || !/^[a-zA-Z]:/.test(p.dir)} onClick={() => setEditing(p)}>✎</button>
+                  <button title={t("Open folder")} disabled={!/^[a-zA-Z]:/.test(p.dir)} onClick={() => invoke("open_path", { path: p.dir })}><I d={P.folder} s={14} /></button>
+                  <button title={t("compose down: remove the project's containers (volumes kept)")} disabled={!canRun || b || !p.total} onClick={() => setAsk({ title: `compose down · ${p.name}?`, body: t("Containers and networks of this project are removed. Volumes (data) are kept. compose up creates them again."), ok: "compose down", onOk: () => compose(p, "down") })}><I d={P.trash} s={14} /></button>
+                  {p.registered && <button title={t("Remove from the list")} onClick={() => setAsk({ title: `${t("Remove from the list")}: ${p.name}?`, body: t("Only the entry in Wagon R goes. The folder, its containers and volumes are not touched."), ok: t("Remove"), danger: false, onOk: () => invoke("docker_project_forget", { name: p.name }).then(load) })}>✕</button>}
+                </span></td>
+              </tr>
+            );
+          })}</tbody></table>
+        {list && !rows.length && <div className="empty">{q ? `${t("Nothing matches")} “${q}”.` : t("No project yet. Press Create to add one from a folder or start a new docker-compose file.")}</div>}
+        {!list && <div className="empty">{t("Loading…")}</div>}
+      </TableCard>
+      {create && <CreateProject home={home} wsl={wsl} run={run} busy={busy} onClose={() => setCreate(false)} onDone={(p, start, build) => { setCreate(false); load(); if (start) compose({ name: p.name, dir: p.dir, files: "", status: "empty", running: 0, total: 0, unhealthy: 0, created: 0, registered: true }, build ? "build" : "up"); }} />}
+      {editing && <ProjectEditor p={editing} wsl={wsl} onClose={() => setEditing(null)} onApply={(build) => { const p = editing; setEditing(null); compose(p, build ? "build" : "up"); }} />}
+      {out && <OutputDialog title={out.title} text={out.text} onClose={() => setOut(null)} />}
+      {needCli && <div className="modal-bg" onClick={() => setNeedCli(false)}><div className="modal" onClick={(e) => e.stopPropagation()}><div className="modal-head"><span>Docker CLI + Compose</span></div><div className="dk-form"><CliInstall run={run} busy={busy} onDone={() => setNeedCli(false)} /></div></div></div>}
+      {ask && <Confirm {...ask} onClose={() => setAsk(null)} />}
+    </>
+  );
+}
+
+function CreateProject({ home, wsl, run, busy, onClose, onDone }: { home: string; wsl: boolean; run: Run; busy: Record<string, boolean>; onClose: () => void; onDone: (p: { name: string; dir: string }, start: boolean, build: boolean) => void }) {
+  const [name, setName] = useState("");
+  const [dir, setDir] = useState("");
+  const [mode, setMode] = useState<"new" | "existing" | "upload">("new");
+  const [compose, setCompose] = useState(TPL_COMPOSE);
+  const [withDf, setWithDf] = useState(false);
+  const [df, setDf] = useState(TPL_DOCKERFILE);
+  const [start, setStart] = useState(true);
+  const [found, setFound] = useState<string | null>(null);
+  const [err, setErr] = useState("");
+  const fileIn = useRef<HTMLInputElement>(null);
+  useEffect(() => { const k = (e: KeyboardEvent) => e.key === "Escape" && onClose(); window.addEventListener("keydown", k); return () => window.removeEventListener("keydown", k); }, [onClose]);
+  const slug = name.trim().toLowerCase();
+  const defDir = slug ? `${home}\\docker\\${slug}` : `${home}\\docker\\<name>`;
+  useEffect(() => {
+    if (mode !== "existing" || !/^[a-zA-Z]:[\\/]/.test(dir.trim())) { setFound(null); return; }
+    const h = setTimeout(() => invoke<string | null>("docker_find_compose", { dir: dir.trim() }).then(setFound).catch(() => setFound(null)), 250);
+    return () => clearTimeout(h);
+  }, [dir, mode]);
+  useEffect(() => { if (mode === "existing" && !name && dir.trim()) { const n = dir.trim().replace(/[\\/]+$/, "").split(/[\\/]/).pop() ?? ""; setName(n.toLowerCase().replace(/[^a-z0-9_-]/g, "")); } }, [dir, mode]); // eslint-disable-line
+  const toggleDf = (v: boolean) => { setWithDf(v); if (v && compose === TPL_COMPOSE) setCompose(TPL_COMPOSE_BUILD); if (!v && compose === TPL_COMPOSE_BUILD) setCompose(TPL_COMPOSE); };
+  const go = async () => {
+    setErr("");
+    try {
+      const r = await invoke<{ name: string; dir: string }>("docker_project_create", { name: slug, dir: dir.trim(), mode: mode === "existing" ? "existing" : "new", compose: mode === "existing" ? "" : compose, dockerfile: mode !== "existing" && withDf ? df : "" });
+      onDone(r, start && wsl, withDf && mode !== "existing");
+    } catch (e) { setErr(String(e)); }
+  };
+  const valid = /^[a-z0-9][a-z0-9_-]*$/.test(slug) && (mode !== "existing" || !!found);
+  return (
+    <div className="modal-bg" onClick={onClose}>
+      <div className="modal dk-run dk-wide" role="dialog" aria-modal="true" aria-label={t("Create project")} onClick={(e) => e.stopPropagation()}>
+        <div className="modal-head"><span>{t("Create project")}</span></div>
+        <div className="dk-form">
+          <div className="dk-seg" role="tablist">
+            {([["new", t("New docker-compose file")], ["upload", t("Upload docker-compose.yml")], ["existing", t("Existing folder")]] as [typeof mode, string][]).map(([k, l]) => <button key={k} role="tab" aria-selected={mode === k} className={mode === k ? "on" : ""} onClick={() => { setMode(k); if (k === "upload") fileIn.current?.click(); }}>{l}</button>)}
+            <input ref={fileIn} type="file" accept=".yml,.yaml" hidden onChange={async (e) => { const f0 = e.target.files?.[0]; if (f0) { setCompose(await f0.text()); setMode("upload"); if (!name) setName(f0.name.replace(/\.(ya?ml)$/i, "").replace(/^docker-compose$|^compose$/, "").toLowerCase()); } }} />
+          </div>
+          {mode === "existing" ? (
+            <label>{t("Folder")} *<input className="mono dk-inp" value={dir} onChange={(e) => setDir(e.target.value)} placeholder={"D:\\projects\\shop"} spellCheck={false} />
+              <small className={found ? "" : "muted"}>{dir.trim() ? (found ? `✓ ${found}` : t("No compose.yaml / docker-compose.yml found in this folder")) : t("The folder that holds compose.yaml or docker-compose.yml")}</small></label>
+          ) : null}
+          <div className="row" style={{ gap: 10, alignItems: "flex-start" }}>
+            <label style={{ flex: 1 }}>{t("Project name")} *<input className="mono dk-inp" value={name} onChange={(e) => setName(e.target.value)} placeholder="leo-n8n" spellCheck={false} />
+              {name && !/^[a-z0-9][a-z0-9_-]*$/.test(slug) && <small className="msg warn">{t("lowercase letters, digits, - and _")}</small>}</label>
+            {mode !== "existing" && <label style={{ flex: 2 }}>{t("Path")}<input className="mono dk-inp" value={dir} onChange={(e) => setDir(e.target.value)} placeholder={defDir} spellCheck={false} /><small className="muted">{t("Empty = the docker folder inside Wagon R home")}</small></label>}
+          </div>
+          {mode !== "existing" && <>
+            <label>{mode === "upload" ? t("docker-compose.yml (uploaded, you can edit it)") : "compose.yaml"}
+              <textarea className="dk-inp dk-code" rows={11} value={compose} onChange={(e) => setCompose(e.target.value)} spellCheck={false} /></label>
+            <label className="row" style={{ gap: 8, display: "flex" }}><input type="checkbox" checked={withDf} onChange={(e) => toggleDf(e.target.checked)} /> {t("Also create a Dockerfile (build your own image)")}</label>
+            {withDf && <textarea className="dk-inp dk-code" rows={8} value={df} onChange={(e) => setDf(e.target.value)} spellCheck={false} aria-label="Dockerfile" />}
+          </>}
+          <label className="row" style={{ gap: 8, display: "flex" }}><input type="checkbox" checked={start && wsl} disabled={!wsl} onChange={(e) => setStart(e.target.checked)} /> {t("Start the project after creating it")}{!wsl && <small className="muted"> ({t("needs the WSL engine")})</small>}</label>
+          {err && <span className="msg err">{err}</span>}
+          <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
+            <button className="btn" onClick={onClose}>{t("Cancel")}</button>
+            <button className="btn primary" disabled={!valid || busy["dk-create"]} onClick={() => run("dk-create", go)}>{t("Create")}</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ProjectEditor({ p, wsl, onClose, onApply }: { p: ProjectInfo; wsl: boolean; onClose: () => void; onApply: (build: boolean) => void }) {
+  const files = [p.compose_file || "compose.yaml", "Dockerfile", ".env"];
+  const [file, setFile] = useState(files[0]);
+  const [text, setText] = useState<string | null>(null);
+  const [orig, setOrig] = useState<string | null>(null);
+  const [msg, setMsg] = useState("");
+  useEffect(() => { setText(null); setMsg(""); invoke<string | null>("docker_project_file", { dir: p.dir, file }).then((x) => { setText(x ?? ""); setOrig(x); }).catch((e) => setMsg(String(e))); }, [p.dir, file]);
+  useEffect(() => { const k = (e: KeyboardEvent) => e.key === "Escape" && onClose(); window.addEventListener("keydown", k); return () => window.removeEventListener("keydown", k); }, [onClose]);
+  const save = async () => { await invoke("docker_project_save", { dir: p.dir, file, text: text ?? "" }); setOrig(text); setMsg(t("Saved")); };
+  return (
+    <div className="modal-bg" onClick={onClose}>
+      <div className="modal dk-run dk-wide" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-head"><span className="mono">{p.name}</span></div>
+        <div className="dk-form">
+          <div className="dk-seg">{files.map((f0) => <button key={f0} className={file === f0 ? "on" : ""} onClick={() => setFile(f0)}>{f0}</button>)}</div>
+          <span className="muted mono" style={{ fontSize: 11 }}>{p.dir}\\{file}{orig === null && text !== null ? ` · ${t("new file")}` : ""}</span>
+          {text === null ? <div className="empty">{msg || t("Loading…")}</div> : <textarea className="dk-inp dk-code" rows={18} value={text} onChange={(e) => setText(e.target.value)} spellCheck={false} />}
+          {msg && text !== null && <span className="muted" style={{ fontSize: 12 }}>{msg}</span>}
+          <div className="row" style={{ justifyContent: "flex-end", gap: 8, flexWrap: "wrap" }}>
+            <button className="btn" onClick={onClose}>{t("Close")}</button>
+            <button className="btn" disabled={text === null || text === orig} onClick={() => save().catch((e) => setMsg(String(e)))}>{t("Save")}</button>
+            <button className="btn" disabled={!wsl || text === null} onClick={() => save().then(() => onApply(true)).catch((e) => setMsg(String(e)))}>{t("Save & rebuild")}</button>
+            <button className="btn primary" disabled={!wsl || text === null} onClick={() => save().then(() => onApply(false)).catch((e) => setMsg(String(e)))}>{t("Save & compose up")}</button>
+          </div>
+        </div>
+      </div>
     </div>
   );
 }

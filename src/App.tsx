@@ -103,7 +103,7 @@ export default function App() {
   const [collapsed, setCollapsedS] = useState(() => localStorage.getItem("wagonr-side") === "1");
   const setCollapsed = (v: boolean) => { setCollapsedS(v); localStorage.setItem("wagonr-side", v ? "1" : "0"); };
   const [wsSaved, setWsSaved] = useState(() => localStorage.getItem("wagonr-ws") ?? "lamp");
-  const [dtab, setDtabS] = useState<DockerTab>(() => (DOCKER_TABS.some(([k]) => k === localStorage.getItem("wagonr-dtab")) ? localStorage.getItem("wagonr-dtab") as DockerTab : "containers"));
+  const [dtab, setDtabS] = useState<DockerTab>(() => (DOCKER_TABS.some(([k]) => k === localStorage.getItem("wagonr-dtab")) ? localStorage.getItem("wagonr-dtab") as DockerTab : "overview"));
   const on = snap?.settings.modules ?? ["lamp"];
   const known = ["lamp", "docker"].filter((m) => on.includes(m));
   const mods = known.length ? known : ["lamp"];
@@ -171,7 +171,7 @@ export default function App() {
         {!snap ? <div className="empty">{t("Loading…")}</div> : ws === "docker" ? (
           <>
             <UpdatePrompt />
-            <ErrorBoundary label="Docker"><DockerWorkspace tab={dtab} run={run} busy={busy} /></ErrorBoundary>
+            <ErrorBoundary label="Docker"><DockerWorkspace tab={dtab} run={run} busy={busy} home={snap.home} onNav={setDtab} /></ErrorBoundary>
           </>
         ) : (
           <>
