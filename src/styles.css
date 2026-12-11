@@ -416,3 +416,11 @@ table.sites2 td, table.sites2 th { padding: 9px 8px; }
 @media (max-width: 760px) { .dk-split { grid-template-columns: 1fr; grid-template-rows: minmax(200px, 40%) minmax(0, 1fr); } }
 @media (prefers-reduced-motion: reduce) { .dk-toggle, .dk-toggle span { transition: none; } }
 .dk-logs .s { color: color-mix(in srgb, var(--text) 75%, var(--warn)); }
+
+.dk-inp { background: var(--bg); border: 1px solid var(--border); color: var(--text); border-radius: 8px; padding: 7px 10px; font-size: 13px; min-width: 0; }
+.dk-head .dk-inp { width: min(260px, 40vw); }
+.modal.dk-run { width: min(620px, 100%); }
+.dk-form { padding: 14px 18px; display: grid; gap: 10px; font-size: 13px; }
+.dk-form label { display: grid; gap: 5px; }
+.dk-form textarea { resize: vertical; font-family: var(--mono); }
+.dk-fl { font-weight: 500; margin-top: 4px; }

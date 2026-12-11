@@ -152,11 +152,14 @@ function Containers({ o, run, busy }: { o: Overview; run: Run; busy: Record<stri
   const running = o.containers.filter((c) => c.state === "running").length;
   const act = (c: Ctr, a: string) => run(`dk-${c.id}`, () => invoke("docker_action", { id: c.id, action: a }));
   const proj = (p: string, a: string) => run(`dkp-${p}`, () => invoke("docker_project", { project: p, action: a }));
+  const [runOpen, setRunOpen] = useState(false);
   return (
     <>
       <div className="head dk-head">
         <div><h1>{t("Containers")}</h1><p>{running} {t("running")} · {o.containers.length} {t("total")} · <span className="mono">{o.engine.endpoint}</span></p></div>
+        <button className="btn primary" onClick={() => setRunOpen(true)}>＋ {t("Run container")}</button>
       </div>
+      {runOpen && <RunDialog wsl={o.engine.endpoint.startsWith("wsl:")} run={run} busy={busy} onClose={() => setRunOpen(false)} />}
       {!o.containers.length ? <div className="card empty">{t("No containers yet. Run one with docker run or docker compose up, it shows up here.")}</div> : (
         <div className="dk-split">
           <div className="card dk-list">
@@ -346,10 +349,16 @@ function Images({ o, run, busy }: { o: Overview; run: Run; busy: Record<string, 
   const [ask, setAsk] = useState<Ask>(null);
   const total = o.images.reduce((a, i) => a + i.size, 0);
   const dangling = o.images.filter((i) => !i.tags.length && !i.used_by).length;
+  const [img, setImg] = useState("");
+  const pull = () => { const v = img.trim(); if (!v) return; run("dk-pull", () => invoke<string>("docker_pull", { image: v }).then(() => setImg("")), `${t("Pulled")} ${v}`); };
   return (
     <>
       <div className="head dk-head">
         <div><h1>{t("Images")}</h1><p>{o.images.length} {t("images")} · {fmtBytes(total)}</p></div>
+        <span className="row" style={{ gap: 6 }}>
+          <input className="mono dk-inp" placeholder="nginx:alpine" value={img} onChange={(e) => setImg(e.target.value)} onKeyDown={(e) => e.key === "Enter" && pull()} aria-label={t("Image to pull")} spellCheck={false} />
+          <button className="btn primary" disabled={busy["dk-pull"] || !img.trim()} onClick={pull}>{busy["dk-pull"] ? t("Pulling…") : t("Pull")}</button>
+        </span>
         <button className="btn" disabled={busy["dk-prune-images"]} onClick={() => setAsk({ title: t("Remove dangling images?"), body: <>{t("Images without a tag that no container uses are removed.")} ({dangling})</>, ok: t("Remove"), onOk: () => run("dk-prune-images", () => invoke<number>("docker_prune", { what: "images" }).then((n) => `${t("Freed")} ${fmtBytes(n)}`), t("Done")) })}>{t("Remove dangling")}</button>
       </div>
       <TableCard>
@@ -413,6 +422,74 @@ function Networks({ o, run, busy }: { o: Overview; run: Run; busy: Record<string
       </TableCard>
       {ask && <Confirm {...ask} onClose={() => setAsk(null)} />}
     </>
+  );
+}
+
+// ------------------------------------------------------------------ run dialog
+function RunDialog({ wsl, run, busy, onClose }: { wsl: boolean; run: Run; busy: Record<string, boolean>; onClose: () => void }) {
+  const [image, setImage] = useState("");
+  const [name, setName] = useState("");
+  const [ports, setPorts] = useState<{ host: string; container: string }[]>([{ host: "", container: "" }]);
+  const [mounts, setMounts] = useState<{ source: string; target: string }[]>([]);
+  const [env, setEnv] = useState("");
+  const [restart, setRestart] = useState("no");
+  const [command, setCommand] = useState("");
+  const [err, setErr] = useState("");
+  useEffect(() => { const k = (e: KeyboardEvent) => e.key === "Escape" && onClose(); window.addEventListener("keydown", k); return () => window.removeEventListener("keydown", k); }, [onClose]);
+  const go = async () => {
+    setErr("");
+    const spec = {
+      image: image.trim(), name: name.trim(), restart, command,
+      ports: ports.filter((p) => p.container.trim()).map((p) => ({ host: Number(p.host) || 0, container: Number(p.container) || 0, udp: /udp/i.test(p.container) })),
+      mounts: mounts.filter((m) => m.source.trim() || m.target.trim()),
+      env: env.split(/\r?\n/).map((l) => l.trim()).filter(Boolean),
+    };
+    const r = await run("dk-run", () => invoke<string>("docker_run", { spec }), `${t("Started")} ${spec.name || spec.image}`);
+    if (typeof r === "string") onClose(); else setErr(t("See the message at the bottom of the window."));
+  };
+  const inp = (v: string, set: (x: string) => void, ph: string, w?: number) => <input className="mono dk-inp" style={w ? { width: w } : { flex: 1 }} value={v} placeholder={ph} onChange={(e) => set(e.target.value)} spellCheck={false} />;
+  return (
+    <div className="modal-bg" onClick={onClose}>
+      <div className="modal dk-run" role="dialog" aria-modal="true" aria-label={t("Run container")} onClick={(e) => e.stopPropagation()}>
+        <div className="modal-head"><span>{t("Run container")}</span></div>
+        <div className="dk-form">
+          <label>{t("Image")} *{inp(image, setImage, "nginx:alpine")}<small className="muted">{t("Pulled first when the engine does not have it.")}</small></label>
+          <label>{t("Name")}{inp(name, setName, t("optional"))}</label>
+          <div className="dk-fl">{t("Ports")} <small className="muted">{t("host → container")}</small></div>
+          {ports.map((p, i) => (
+            <div key={i} className="row" style={{ gap: 6, flexWrap: "nowrap" }}>
+              {inp(p.host, (x) => setPorts(ports.map((q, j) => j === i ? { ...q, host: x } : q)), "8080", 90)}<span className="muted">→</span>
+              {inp(p.container, (x) => setPorts(ports.map((q, j) => j === i ? { ...q, container: x } : q)), "80", 90)}
+              <button className="btn sm" aria-label={t("Remove")} onClick={() => setPorts(ports.filter((_, j) => j !== i))}>×</button>
+            </div>
+          ))}
+          <button className="btn sm" style={{ justifySelf: "start" }} onClick={() => setPorts([...ports, { host: "", container: "" }])}>＋ {t("Port")}</button>
+          <div className="dk-fl">{t("Volumes / folders")} <small className="muted">{wsl ? t("a volume name or a Windows folder (C:\\…), mapped to /mnt/c/… for the WSL engine") : t("a volume name or a folder")}</small></div>
+          {mounts.map((m, i) => (
+            <div key={i} className="row" style={{ gap: 6, flexWrap: "nowrap" }}>
+              {inp(m.source, (x) => setMounts(mounts.map((q, j) => j === i ? { ...q, source: x } : q)), "mydata  |  D:\\site")}<span className="muted">→</span>
+              {inp(m.target, (x) => setMounts(mounts.map((q, j) => j === i ? { ...q, target: x } : q)), "/data", 140)}
+              <button className="btn sm" aria-label={t("Remove")} onClick={() => setMounts(mounts.filter((_, j) => j !== i))}>×</button>
+            </div>
+          ))}
+          <button className="btn sm" style={{ justifySelf: "start" }} onClick={() => setMounts([...mounts, { source: "", target: "" }])}>＋ {t("Volume")}</button>
+          <label>{t("Environment")} <small className="muted">KEY=VALUE, {t("one per line")}</small>
+            <textarea className="mono dk-inp" rows={3} value={env} onChange={(e) => setEnv(e.target.value)} spellCheck={false} /></label>
+          <div className="row" style={{ gap: 10 }}>
+            <label style={{ flex: 1 }}>{t("Restart")}
+              <select className="dk-inp" value={restart} onChange={(e) => setRestart(e.target.value)}>
+                <option value="no">{t("Never")}</option><option value="unless-stopped">{t("Unless stopped")}</option><option value="always">{t("Always")}</option><option value="on-failure">{t("On failure")}</option>
+              </select></label>
+            <label style={{ flex: 2 }}>{t("Command")}{inp(command, setCommand, t("optional, overrides the image's"))}</label>
+          </div>
+          {err && <span className="msg err">{err}</span>}
+          <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
+            <button className="btn" onClick={onClose}>{t("Cancel")}</button>
+            <button className="btn primary" disabled={!image.trim() || busy["dk-run"]} onClick={go}>{busy["dk-run"] ? t("Starting…") : t("Run")}</button>
+          </div>
+        </div>
+      </div>
+    </div>
   );
 }
 

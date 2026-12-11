@@ -542,6 +542,122 @@ pub fn prune(ep: &Endpoint, what: &str) -> anyhow::Result<u64> {
     Ok(v.get("SpaceReclaimed").and_then(|x| x.as_u64()).unwrap_or(0))
 }
 
+// ---------------------------------------------------------------- pull / run
+
+/// Image reference as typed by a person: nginx, nginx:alpine, ghcr.io/org/app:1.2, repo@sha256:…
+pub fn valid_image(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 255 && !s.starts_with(['-', '.', '/', ':'])
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:@".contains(c))
+}
+
+/// Splits "repo:tag" (a ':' after the last '/' is the tag; a digest stays in the name).
+pub fn split_image(s: &str) -> (String, String) {
+    if s.contains('@') { return (s.to_string(), String::new()); }
+    let slash = s.rfind('/').map(|i| i + 1).unwrap_or(0);
+    match s[slash..].rfind(':') {
+        Some(i) => (s[..slash + i].to_string(), s[slash + i + 1..].to_string()),
+        None => (s.to_string(), "latest".to_string()),
+    }
+}
+
+/// The pull answer is a stream of JSON objects; an error can arrive as one of them with status 200.
+pub fn pull_result(body: &[u8]) -> anyhow::Result<String> {
+    let mut last = String::new();
+    let txt = String::from_utf8_lossy(body);
+    let de = serde_json::Deserializer::from_str(&txt).into_iter::<Value>();
+    for v in de.flatten() {
+        if let Some(e) = v.get("error").and_then(|x| x.as_str()) { anyhow::bail!("{e}"); }
+        if let Some(st) = v.get("status").and_then(|x| x.as_str()) { last = st.to_string(); }
+    }
+    Ok(last)
+}
+
+pub fn pull(ep: &Endpoint, image: &str) -> anyhow::Result<String> {
+    if !valid_image(image) { anyhow::bail!("invalid image name {image:?}"); }
+    let (repo, tag) = split_image(image);
+    let mut p = format!("/images/create?fromImage={}", pct(&repo));
+    if !tag.is_empty() { p += &format!("&tag={}", pct(&tag)); }
+    let r = request(ep, "POST", &p, None, Duration::from_secs(1800))?.ok()?;
+    pull_result(&r.body)
+}
+
+#[derive(Debug, Clone, serde::Deserialize, Default)]
+pub struct PortMap { pub host: u16, pub container: u16, #[serde(default)] pub udp: bool }
+#[derive(Debug, Clone, serde::Deserialize, Default)]
+pub struct Mount { pub source: String, pub target: String }
+#[derive(Debug, Clone, serde::Deserialize, Default)]
+pub struct RunSpec {
+    pub image: String,
+    #[serde(default)] pub name: String,
+    #[serde(default)] pub ports: Vec<PortMap>,
+    /// KEY=VALUE
+    #[serde(default)] pub env: Vec<String>,
+    #[serde(default)] pub mounts: Vec<Mount>,
+    /// no | unless-stopped | always | on-failure
+    #[serde(default)] pub restart: String,
+    /// Optional command, split on spaces.
+    #[serde(default)] pub command: String,
+}
+
+/// A Windows path for a bind mount, as the engine sees it (WSL engine: /mnt/c/…).
+pub fn host_path(ep: &Endpoint, p: &str) -> String {
+    let b = p.as_bytes();
+    let win = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/');
+    match ep {
+        Endpoint::Wsl(_) if win => format!("/mnt/{}/{}", (b[0] as char).to_ascii_lowercase(), p[3..].replace('\\', "/").trim_end_matches('/')),
+        _ => p.to_string(),
+    }
+}
+
+pub fn run_body(ep: &Endpoint, s: &RunSpec) -> anyhow::Result<Value> {
+    if !valid_image(&s.image) { anyhow::bail!("invalid image name {:?}", s.image); }
+    let mut exposed = serde_json::Map::new();
+    let mut bindings = serde_json::Map::new();
+    for p in &s.ports {
+        if p.container == 0 { continue; }
+        let k = format!("{}/{}", p.container, if p.udp { "udp" } else { "tcp" });
+        exposed.insert(k.clone(), serde_json::json!({}));
+        if p.host > 0 { bindings.insert(k, serde_json::json!([{ "HostPort": p.host.to_string() }])); }
+    }
+    let mut binds = vec![];
+    for m in &s.mounts {
+        let (src, dst) = (m.source.trim(), m.target.trim());
+        if src.is_empty() || !dst.starts_with('/') { anyhow::bail!("mount needs a source and an absolute target (/data)"); }
+        binds.push(format!("{}:{dst}", host_path(ep, src)));
+    }
+    for e in &s.env { if !e.contains('=') || e.starts_with('=') { anyhow::bail!("environment line {e:?} is not KEY=VALUE"); } }
+    let restart = match s.restart.as_str() { "" | "no" => "no", "unless-stopped" => "unless-stopped", "always" => "always", "on-failure" => "on-failure", x => anyhow::bail!("unknown restart policy {x}") };
+    let mut body = serde_json::json!({
+        "Image": s.image,
+        "Env": s.env,
+        "ExposedPorts": exposed,
+        "Labels": { "com.wagonr.created": "1" },
+        "HostConfig": { "PortBindings": bindings, "Binds": binds, "RestartPolicy": { "Name": restart } },
+    });
+    let cmd: Vec<&str> = s.command.split_whitespace().collect();
+    if !cmd.is_empty() { body["Cmd"] = serde_json::json!(cmd); }
+    Ok(body)
+}
+
+/// Creates and starts a container; pulls the image first when the engine does not have it.
+pub fn run(ep: &Endpoint, s: &RunSpec) -> anyhow::Result<String> {
+    let body = run_body(ep, s)?;
+    let name = s.name.trim();
+    if !name.is_empty() && (!valid_ref(name) || name.contains(':')) { anyhow::bail!("invalid container name {name:?}"); }
+    let path = if name.is_empty() { "/containers/create".to_string() } else { format!("/containers/create?name={}", pct(name)) };
+    let mut r = request(ep, "POST", &path, Some(&body), Duration::from_secs(60))?;
+    if r.status == 404 {
+        pull(ep, &s.image)?;
+        r = request(ep, "POST", &path, Some(&body), Duration::from_secs(60))?;
+    }
+    let v = r.ok()?.json()?;
+    let id = v.get("Id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    if let Err(e) = container_action(ep, &id, "start") {
+        anyhow::bail!("created but could not start: {e:#}");
+    }
+    Ok(id)
+}
+
 // ---------------------------------------------------------------- WSL engine
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -731,6 +847,28 @@ mod tests {
     fn refs_and_pct() {
         assert!(valid_ref("sha256:abc") && valid_ref("shop_data") && !valid_ref("../x") && !valid_ref("a/b") && !valid_ref("-rf"));
         assert_eq!(pct("{\"a\":[\"x=y\"]}"), "%7B%22a%22%3A%5B%22x%3Dy%22%5D%7D");
+    }
+
+    #[test]
+    fn pull_and_run_helpers() {
+        assert_eq!(split_image("nginx"), ("nginx".into(), "latest".into()));
+        assert_eq!(split_image("nginx:alpine"), ("nginx".into(), "alpine".into()));
+        assert_eq!(split_image("localhost:5000/app"), ("localhost:5000/app".into(), "latest".into()));
+        assert_eq!(split_image("ghcr.io/o/app:1.2"), ("ghcr.io/o/app".into(), "1.2".into()));
+        assert!(valid_image("mysql:8.4") && !valid_image("-x") && !valid_image("a b") && !valid_image("x;rm"));
+        assert_eq!(pull_result(b"{\"status\":\"Pulling\"}\r\n{\"status\":\"Status: Downloaded newer image for nginx:alpine\"}").unwrap(), "Status: Downloaded newer image for nginx:alpine");
+        assert!(pull_result(b"{\"status\":\"Pulling\"}{\"errorDetail\":{\"message\":\"nope\"},\"error\":\"manifest unknown\"}").unwrap_err().to_string().contains("manifest unknown"));
+        let wsl = Endpoint::Wsl("Ubuntu".into());
+        assert_eq!(host_path(&wsl, r"D:\DevSpaces\site\"), "/mnt/d/DevSpaces/site");
+        assert_eq!(host_path(&wsl, "myvolume"), "myvolume");
+        assert_eq!(host_path(&Endpoint::Pipe("docker_engine".into()), r"C:\x"), r"C:\x");
+        let spec = RunSpec { image: "nginx:alpine".into(), ports: vec![PortMap { host: 8080, container: 80, udp: false }], env: vec!["A=1".into()],
+            mounts: vec![Mount { source: r"C:\www".into(), target: "/usr/share/nginx/html".into() }], restart: "unless-stopped".into(), command: "nginx -g daemon off;".into(), ..Default::default() };
+        let b = run_body(&wsl, &spec).unwrap();
+        assert_eq!(b["HostConfig"]["PortBindings"]["80/tcp"][0]["HostPort"], "8080");
+        assert_eq!(b["HostConfig"]["Binds"][0], "/mnt/c/www:/usr/share/nginx/html");
+        assert_eq!(b["Cmd"][3], "off;");
+        assert!(run_body(&wsl, &RunSpec { image: "x".into(), env: vec!["NOEQ".into()], ..Default::default() }).is_err());
     }
 
     /// Needs a running engine: cargo test --lib docker::tests::live -- --ignored --nocapture
