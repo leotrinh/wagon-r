@@ -308,6 +308,20 @@ mod tests {
         assert!(link_owner_pairs(b"").is_empty());
     }
 
+    /// Live, headless: copies the scratch volume `wagonr-imp-scratch` from Docker Desktop into
+    /// Ubuntu with the real code. Needs WAGONR_TEST_HOME (a home with bin/docker-cli).
+    #[test]
+    #[ignore]
+    fn live_copy_scratch() {
+        let mut s = crate::config::Settings::default();
+        s.home = std::env::var("WAGONR_TEST_HOME").expect("WAGONR_TEST_HOME").into();
+        let c = copy_volume(&s, &Endpoint::Wsl("Ubuntu".into()), "wagonr-imp-scratch").unwrap();
+        println!("{c:?}");
+        assert!(c.same && !c.skipped, "{c:?}");
+        let c2 = copy_volume(&s, &Endpoint::Wsl("Ubuntu".into()), "wagonr-imp-scratch").unwrap();
+        assert!(c2.skipped && c2.same, "second run must see the same data: {c2:?}");
+    }
+
     #[test]
     fn merge_volumes() {
         let anon = "0f".repeat(32);
