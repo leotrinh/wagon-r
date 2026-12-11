@@ -435,7 +435,7 @@ function FilesPane({ c, run }: { c: Ctr; run: Run }) {
     if (e.kind === "dir" || e.kind === "link") { if (e.kind === "dir") { setPath(p); setView(null); return; } }
     setView({ path: p });
     try { setView({ path: p, f: await invoke<FileText>("docker_cat", { id: c.id, path: p }) }); }
-    catch (x) { if (e.kind === "link") { setPath(p); setView(null); } else setView({ path: p, err: String(x) }); }
+    catch (x) { if (e.kind === "link" && String(x).includes("not a regular file")) { setView(null); setPath(p); } else setView({ path: p, err: String(x) }); }
   };
   const download = (p: string) => run(`dk-dl`, async () => { const where = await invoke<string>("docker_download", { id: c.id, path: p }); invoke("reveal_path", { path: where }).catch(() => {}); }, t("Saved to Downloads"));
   const upload = async (files: FileList | null) => {

@@ -962,7 +962,20 @@ pub fn read_file(ep: &Endpoint, id: &str, path: &str) -> anyhow::Result<FileText
     Ok(FileText { text: if binary { String::new() } else { String::from_utf8_lossy(d).to_string() }, truncated, binary })
 }
 
+/// The archive of a path; a symbolic link is followed once (readlink -f) so /etc/os-release works.
 fn archive(ep: &Endpoint, id: &str, path: &str) -> anyhow::Result<Vec<u8>> {
+    let t = archive_raw(ep, id, path)?;
+    if tar_first_file(&t).is_none() && t.len() >= 512 && t[156] == b'2' {
+        if let Ok(o) = exec(ep, id, &["readlink", "-f", path], Duration::from_secs(15)) {
+            if let Some(real) = o.lines.iter().find(|l| !l.err).map(|l| l.text.trim().to_string()).filter(|r| r.starts_with('/') && r != path) {
+                return archive_raw(ep, id, &real);
+            }
+        }
+    }
+    Ok(t)
+}
+
+fn archive_raw(ep: &Endpoint, id: &str, path: &str) -> anyhow::Result<Vec<u8>> {
     need(id)?;
     let p: String = path.split('/').map(pct).collect::<Vec<_>>().join("/");
     Ok(request(ep, "GET", &format!("/containers/{id}/archive?path={p}"), None, Duration::from_secs(120))?.ok()?.body)
@@ -1022,7 +1035,10 @@ pub fn tar_first_file(t: &[u8]) -> Option<(String, Vec<u8>)> {
         match typ {
             b'L' => { long_name = Some(String::from_utf8_lossy(&t[data_start..data_end]).trim_end_matches('\0').to_string()); }
             b'0' | 0 => return Some((long_name.take().unwrap_or(name), t[data_start..data_end].to_vec())),
-            _ => { long_name = None; }
+            // pax extended headers come before the entry itself
+            b'x' | b'g' => {}
+            // the path itself is a folder, a link or a device: not a file
+            _ => return None,
         }
         i = data_start + size.div_ceil(512) * 512;
     }
@@ -1296,6 +1312,9 @@ mod tests {
         let sum: u32 = t[..512].iter().enumerate().map(|(i, b)| if (148..156).contains(&i) { 32 } else { *b as u32 }).sum();
         assert_eq!(octal(&t[148..156]) as u32, sum);
         assert!(tar_single(&"x".repeat(120), b"", 0).is_err());
+        let mut dir = tar_single("d", b"", 0).unwrap();
+        dir[156] = b'5';
+        assert_eq!(tar_first_file(&dir), None);
         let l = |t: &str| LogLine { err: false, text: t.into() };
         let e = parse_listing(&[l("regular file|12|1700000000|/etc/hostname"), l("directory|4096|1700000001|/etc/nginx"), l("symbolic link|9|1|/etc/mtab"), LogLine { err: true, text: "find: x: Permission denied".into() }]);
         assert_eq!(e.iter().map(|x| (x.name.as_str(), x.kind.as_str())).collect::<Vec<_>>(), vec![("nginx", "dir"), ("hostname", "file"), ("mtab", "link")]);
