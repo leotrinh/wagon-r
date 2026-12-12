@@ -1,6 +1,6 @@
 [package]
 name = "wagon-r"
-version = "0.4.4"
+version = "0.5.0"
 description = "Wagon R - Local stack, zero drag"
 authors = ["Leo"]
 license = "MIT"
