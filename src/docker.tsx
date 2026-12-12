@@ -125,7 +125,7 @@ export function DockerWorkspace({ tab, run, busy, home, onNav }: { tab: DockerTa
   const o = st.overview;
   return (
     <div className="dk-root">
-      {!o ? <EngineSetup st={st} run={act} busy={busy} reload={load} /> : (
+      {!o ? <EngineSetup st={st} run={act} busy={busy} reload={load} tab={tab} /> : (
         <ErrorBoundary label="Docker">
           {tab === "overview" && <OverviewView o={o} onNav={onNav} />}
           {tab === "projects" && <Projects o={o} run={act} busy={busy} home={home} />}
@@ -1024,13 +1024,20 @@ function EndpointField({ setting, run, busy }: { setting: string; run: Run; busy
   );
 }
 
-function EngineSetup({ st, run, busy, reload }: { st: DockerState; run: Run; busy: Record<string, boolean>; reload: () => void }) {
+function EngineSetup({ st, run, busy, reload, tab }: { st: DockerState; run: Run; busy: Record<string, boolean>; reload: () => void; tab: DockerTab }) {
   const [checks, setChecks] = useState<Record<string, WslCheck>>({});
   const noEngine = st.error === "no-engine";
-  const check = (d: string) => run(`dk-chk-${d}`, async () => { const c = await invoke<WslCheck>("docker_wsl_check", { distro: d }); setChecks((x) => ({ ...x, [d]: c })); });
+  const page = DOCKER_TABS.find(([k]) => k === tab)?.[1] ?? "Docker";
+  // One click: look inside the distro, and when dockerd is there start it (Wagon R then remembers this engine).
+  const startIn = (d: string) => run(`dk-wsl-${d}`, async () => {
+    const c = await invoke<WslCheck>("docker_wsl_check", { distro: d });
+    setChecks((x) => ({ ...x, [d]: c }));
+    if (!c.dockerd || !c.python3) throw new Error(!c.dockerd ? t("Docker Engine is not installed in this distro.") : t("python3 is needed in the distro."));
+    await invoke("docker_wsl_engine", { distro: d, start: true });
+  }, t("Docker engine started"));
   return (
     <>
-      <div className="head dk-head"><div><h1>Docker</h1><p>{t("Wagon R talks to a Docker Engine directly. Docker Desktop is not needed.")}</p></div>
+      <div className="head dk-head"><div><h1>{t(page)}</h1><p>{t("This page needs a running Docker engine. Start one below; Wagon R remembers it for next time.")}</p></div>
         <button className="btn" onClick={reload}><I d={P.refresh} s={14} /> {t("Look again")}</button></div>
       <div className="card" style={{ padding: 16, display: "grid", gap: 10 }}>
         <b>{noEngine ? t("No Docker engine is running") : t("Cannot reach the Docker engine")}</b>
@@ -1039,7 +1046,7 @@ function EngineSetup({ st, run, busy, reload }: { st: DockerState; run: Run; bus
       </div>
       <div className="card" style={{ padding: 16, display: "grid", gap: 10 }}>
         <b>{t("Docker Engine in WSL")}</b>
-        <span className="muted" style={{ fontSize: 13 }}>{t("Wagon R reaches dockerd in the distro through wsl.exe; nothing is exposed on the network. Checking a distro starts it.")}</span>
+        <span className="muted" style={{ fontSize: 13 }}>{t("Wagon R reaches dockerd in the distro through wsl.exe; nothing is exposed on the network. Starting Docker also starts the distro (a few seconds).")}</span>
         {!st.distros.length && <span className="muted">{t("No WSL distro found.")}</span>}
         {st.distros.map((d) => {
           const c = checks[d.name];
@@ -1054,8 +1061,7 @@ function EngineSetup({ st, run, busy, reload }: { st: DockerState; run: Run; bus
                 <span className={`pill ${c.systemd ? "good" : "warn"}`}>systemd {c.systemd ? "✓" : "—"}</span>
               </span>}
               <div style={{ flex: 1 }} />
-              {!c && <button className="btn sm" disabled={busy[`dk-chk-${d.name}`]} onClick={() => check(d.name)}>{busy[`dk-chk-${d.name}`] ? t("Checking…") : t("Check")}</button>}
-              {ok && <button className="btn sm primary" disabled={busy[`dk-wsl-${d.name}`]} onClick={() => run(`dk-wsl-${d.name}`, () => invoke("docker_wsl_engine", { distro: d.name, start: true }), t("Docker engine started"))}>{busy[`dk-wsl-${d.name}`] ? t("Starting…") : t("Start Docker here")}</button>}
+              {(!c || ok) && <button className="btn sm primary" disabled={busy[`dk-wsl-${d.name}`]} onClick={() => startIn(d.name)}>{busy[`dk-wsl-${d.name}`] ? t("Starting…") : t("Start Docker here")}</button>}
               {c && !c.dockerd && <span className="muted" style={{ fontSize: 12 }}>{t("Docker Engine is not installed in this distro.")}</span>}
               {c && c.dockerd && !c.python3 && <span className="muted" style={{ fontSize: 12 }}>{t("python3 is needed in the distro.")}</span>}
             </div>

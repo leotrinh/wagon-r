@@ -437,7 +437,20 @@ pub fn resolve(saved: &str) -> anyhow::Result<Endpoint> {
         let fast = match &ep { Endpoint::Pipe(n) => std::path::Path::new(&format!(r"\\.\pipe\{n}")).exists(), _ => true };
         if fast && ping(&ep, Duration::from_millis(1500)) { return Ok(ep); }
     }
+    // A distro that is already running with dockerd (never starts a stopped one).
+    for d in auto_wsl_candidates(&wsl_distros()) {
+        let ep = Endpoint::Wsl(d);
+        if ping(&ep, Duration::from_secs(3)) { return Ok(ep); }
+    }
     anyhow::bail!("no-engine")
+}
+
+/// Running WSL distros worth probing in automatic mode (Docker Desktop's own distros excluded).
+pub fn auto_wsl_candidates(list: &[Distro]) -> Vec<String> {
+    list.iter()
+        .filter(|d| d.running && d.version == 2 && !d.name.to_ascii_lowercase().starts_with("docker-desktop"))
+        .map(|d| d.name.clone())
+        .collect()
 }
 
 pub fn engine(ep: &Endpoint) -> anyhow::Result<Engine> {
@@ -1285,6 +1298,17 @@ pub fn wsl_stats(distro: &str) -> anyhow::Result<VmStats> {
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct Distro { pub name: String, pub running: bool, pub version: u8 }
+
+#[cfg(test)]
+mod auto_tests {
+    use super::*;
+    #[test]
+    fn auto_candidates_only_running_wsl2_not_docker_desktop() {
+        let d = |n: &str, r: bool, v: u8| Distro { name: n.into(), running: r, version: v };
+        let l = [d("Ubuntu", true, 2), d("Debian", false, 2), d("docker-desktop", true, 2), d("Old", true, 1)];
+        assert_eq!(auto_wsl_candidates(&l), vec!["Ubuntu".to_string()]);
+    }
+}
 
 fn wide(b: &[u8]) -> String {
     if b.len() >= 2 && b.iter().skip(1).step_by(2).take(8).all(|x| *x == 0) {

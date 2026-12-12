@@ -1,5 +1,5 @@
 WAGON R - Local stack, zero drag
-Version 0.5.0
+Version 0.5.1
 
 ABOUT
 Wagon R is a free, open-source local web development stack for Windows.

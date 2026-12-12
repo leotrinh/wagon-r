@@ -243,6 +243,8 @@ const VI: Record<string, string> = {
   "No WSL distro found.": "Không thấy distro WSL nào.",
   "Docker engine started": "Đã bật Docker engine",
   "Start Docker here": "Bật Docker ở đây",
+  "This page needs a running Docker engine. Start one below; Wagon R remembers it for next time.": "Trang này cần Docker engine đang chạy. Bật một engine bên dưới; Wagon R sẽ nhớ cho lần sau.",
+  "Wagon R reaches dockerd in the distro through wsl.exe; nothing is exposed on the network. Starting Docker also starts the distro (a few seconds).": "Wagon R nói chuyện với dockerd trong distro qua wsl.exe, không mở gì ra mạng. Bật Docker sẽ khởi động distro (vài giây).",
   "Docker Engine is not installed in this distro.": "Distro này chưa cài Docker Engine.",
   "python3 is needed in the distro.": "Distro cần có python3.",
   "Stop Docker in": "Dừng Docker trong",
