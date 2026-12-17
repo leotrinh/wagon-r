@@ -29,18 +29,22 @@ $env:WAGONR_HOME = "$env:TEMP\wagonr-dev"; npm run tauri dev
 ## Project layout
 
 ```
-src/                 React UI (App.tsx, styles.css = design tokens)
+src/                 React UI (App.tsx = LAMP views, docker.tsx = Docker workspace, styles.css = design tokens, i18n.ts)
 src-tauri/src/
   config.rs          settings + on-disk layout
   discovery.rs       finds installed binaries
   services.rs        config rendering + process lifecycle
-  vhost.rs           auto <folder>.test virtual hosts, hosts file
+  vhost.rs           auto <folder>.<tld> virtual hosts, hosts file
   ports.rs           port probes + owner lookup
   ssl.rs             mkcert certificates
   downloader.rs      official builds (catalog/catalog.json)
-  dbimport.rs        MySQL data folder import
-  autostart.rs, logs.rs, lib.rs (Tauri commands, tray)
+  dbimport.rs, mysqlimport.rs   MySQL data folder / live import
+  rt.rs              Node.js / Python runtimes + shims
+  docker.rs, dockerimport.rs    Docker workspace + import from Docker Desktop
+  metrics.rs, autostart.rs, logs.rs, sites.rs, phpext.rs, tunnel.rs
+  lib.rs             Tauri commands, tray, modules
 src-tauri/tests/smoke.rs   real-service tests
+scripts/release.ps1        publish a release (docs/deployment-guide.md)
 ```
 
 ## Tests

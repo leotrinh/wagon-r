@@ -26,11 +26,19 @@ NSIS settings (`tauri.conf.json`): per-user install (`installMode: currentUser`)
 
 ## Release
 
-1. Bump `version` in `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml` and `package.json`.
-2. `npx tauri build`.
-3. Copy the installer to a name without spaces, e.g. `Wagon_R_0.1.0_x64-setup.exe`.
-4. `gh release create v<version> <file> --repo leotrinh/wagon-r --title "Wagon R v<version>" --notes-file notes.md`.
-5. The landing page links `https://github.com/leotrinh/wagon-r/releases/latest/download/<file>`; keep the file name pattern or update the landing page.
+The app version lives in `src-tauri/tauri.conf.json` and `src-tauri/Cargo.toml` (+ `Cargo.lock`), and is shown in `src-tauri/installer/ABOUT.txt`. `package.json` keeps its own unrelated version.
+
+1. Bump the version in those files and commit on `main`.
+2. Build with the updater signing key (minisign; the public key is `plugins.updater.pubkey` in `tauri.conf.json`):
+   ```powershell
+   $env:TAURI_SIGNING_PRIVATE_KEY = "$env:USERPROFILE\.tauri\wagon-r.key"
+   $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = ""
+   npx tauri build      # → Wagon R_<version>_x64-setup.exe + .sig
+   ```
+3. `powershell -File scripts\release.ps1 -Notes notes.md` — see the script header for what it uploads (versioned installer, a stable-name installer for the website, `latest.json` for the in-app updater) and the checks it runs.
+4. The landing page links `https://github.com/leotrinh/wagon-r/releases/latest/download/Wagon_R_x64-setup.exe`; keep that name or update the landing page.
+
+Losing the signing key means existing installs can no longer verify updates; keep it backed up outside the repo.
 
 The installer is not code-signed yet: SmartScreen shows "More info → Run anyway". Mention this in the release notes.
 

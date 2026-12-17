@@ -4,10 +4,13 @@
 
 Wagon R is a Tauri v2 desktop app: a Rust core (`src-tauri/src`) that downloads, configures and supervises native Windows server processes, and a React UI (`src/`) that talks to it through Tauri commands and events.
 
+Features are grouped in **modules** (`Settings.modules`, Settings → Modules & Plugins): `lamp` (the native stack, on by default) and `docker` (opt-in). At least one stays on; Start All on launch runs only when `lamp` is on. Workspace tabs appear only when more than one module is on.
+
 ```mermaid
 flowchart LR
   subgraph UI["React UI (WebView2)"]
-    App["App.tsx<br/>Services · Sites · Logs · Config · Tools · Downloads<br/>Settings page"]
+    App["App.tsx<br/>Dashboard · Services · Sites · Logs · Config · Tools · Runtimes · Downloads<br/>Settings page"]
+    Dui["docker.tsx<br/>Docker workspace"]
   end
   subgraph Core["Rust core (wagon_r_lib)"]
     Cmd["lib.rs<br/>commands · tray · single instance"]
@@ -21,14 +24,20 @@ flowchart LR
     Ports["ports.rs"]
     Tun["tunnel.rs"]
     Ssl["ssl.rs"]
+    Rt["rt.rs<br/>Node / Python"]
+    Dk["docker.rs · dockerimport.rs<br/>Engine API client, compose, import"]
   end
   subgraph Proc["Child processes"]
     Apache[httpd]; Nginx[nginx]; PHP["php-cgi (FastCGI)"]; MySQL[mysqld]; Redis[redis]; Mailpit[mailpit]; CF[cloudflared]; Adm["php -S (Adminer)"]
   end
+  WSL[("WSL 2 distro<br/>dockerd")]
   Net[(Official download sites)]
   CFAPI[(Cloudflare API)]
   App -- invoke / events --> Cmd
-  Cmd --> Cfg & Svc & Sites & Ext & Ports & Tun & Ssl & Dl
+  Dui -- invoke --> Cmd
+  Cmd --> Cfg & Svc & Sites & Ext & Ports & Tun & Ssl & Dl & Rt & Dk
+  Dk -- wsl.exe bridge --> WSL
+  Rt --> Net
   Svc --> Disc & Vh
   Svc --> Apache & Nginx & PHP & MySQL & Redis & Mailpit
   Sites --> Adm
@@ -73,8 +82,29 @@ Layout: `bin\<kind>\<version>`, `etc\`, `www\`, `data\`, `logs\`, `tmp\`, `wagon
 ## Cloudflare Tunnel (`tunnel.rs`)
 
 - `cloudflared.exe` is downloaded from the official GitHub release into `bin\cloudflared\`.
-- **Quick mode** (no account): one `cloudflared tunnel --url http://localhost:<port> --http-host-header <site>.test` per site; the `trycloudflare.com` URL is parsed from its output.
+- **Quick mode** (no account): one `cloudflared tunnel --url http://localhost:<port> --http-host-header <site>.<tld>` per site; the `trycloudflare.com` URL is parsed from its output.
 - **Domain mode** (tunnel token + API token + domain): the token (base64 JSON `{a,t,s}`) gives account and tunnel IDs; Wagon R updates the tunnel ingress (`PUT /accounts/{a}/cfd_tunnel/{t}/configurations`) and a proxied CNAME `<site>.<domain>` → `<t>.cfargotunnel.com`, then runs one connector with `tunnel run --token`.
+
+## Runtimes (`rt.rs`)
+
+Node.js and Python versions live side by side in `bin\<lang>\<version>` (official nodejs.org zips, python.org NuGet package). The active version is exposed through `.cmd` shims in `bin\shims`, which the user adds to `PATH`; Wagon R reports when another install earlier on `PATH` wins.
+
+## Docker workspace (`docker.rs`, `dockerimport.rs`, `src/docker.tsx`)
+
+Goal: manage containers without Docker Desktop. Decisions:
+
+- **Own Engine API client** (HTTP/1.1 over one connection per request) instead of bollard or `docker.exe`: no async runtime in the app, and no dependency on a CLI that disappears with Docker Desktop. Transports: `npipe:<name>`, `tcp://host:port`, `wsl:<distro>` (a tiny bridge run with `wsl.exe -u root` relays the request to `/var/run/docker.sock`). Automatic mode probes known pipes, `tcp://127.0.0.1:2375` and WSL 2 distros that are already running; it never starts a stopped distro.
+- **dockerd is the user's** (installed in their distro). Wagon R only starts/stops it on request and remembers the chosen engine in `Settings.docker_endpoint`.
+- **Compose, CLI and Buildx run inside the distro** from official static Linux builds kept in `bin\docker-cli` (checksums verified), so project paths are Linux paths (`/mnt/<drive>/…`) the engine can mount. Nothing is installed in the distro.
+- **Projects** are compose projects: the registry in `Settings.docker_projects` is merged with compose labels on running containers. Wagon R never overwrites an existing file when creating one; the editor only touches compose files, `Dockerfile` and `.env`.
+- **`docker` for Windows terminals** is an opt-in `.cmd` shim into WSL rather than a named-pipe relay: a relay would hand the Linux engine `C:\` paths it cannot mount. A relay remains an option for tools that require `npipe:`.
+- **Terminal** opens a real TTY in Windows Terminal (`docker exec -it` through WSL) instead of embedding a terminal emulator.
+- **Import from Docker Desktop** streams each named volume as a tar from Docker Desktop's engine into a new volume (same name and labels) in the WSL engine, then compares a content + owner/mode fingerprint on both sides. Existing target volumes are skipped; the source is only read.
+- Docker Desktop and its data are never modified.
+
+## Updates
+
+`tauri-plugin-updater` reads `latest.json` from the latest GitHub release at launch and from About → Check for updates; packages are verified with the public key in `tauri.conf.json`. Publishing: [deployment-guide.md](deployment-guide.md).
 
 ## App shell
 

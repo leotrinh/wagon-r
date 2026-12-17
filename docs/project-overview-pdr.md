@@ -4,22 +4,25 @@
 
 ## Problem
 
-PHP developers on Windows want a one-click local stack (web server, PHP, MySQL, mail catcher, `.test` domains, HTTPS) without WSL/Docker overhead. Existing tools are closed-source, bundle third-party binaries with licensing questions, or are heavy.
+PHP developers on Windows want a one-click local stack (web server, PHP, MySQL, mail catcher, local domains, HTTPS) without WSL/Docker overhead. Existing tools are closed-source, bundle third-party binaries with licensing questions, or are heavy.
+
+The same developers often also run a few containers, and Docker Desktop is heavy (VM, large disk image, license terms for companies). Wagon R offers an optional Docker workspace on a plain `dockerd` in WSL 2.
 
 ## Product principles
 
 1. **Standalone.** Wagon R does not depend on, read config from, or copy binaries of any other stack (Laragon, XAMPP, WAMP…). It downloads **official** builds only (apachelounge.com, windows.php.net, cdn.mysql.com, nginx.org, GitHub releases of Redis/Mailpit/mkcert/cloudflared/Adminer).
 2. **Your data, your folder.** All binaries, configs, sites and databases live in one home folder — the folder chosen in the installer. Uninstall keeps it.
 3. **Never overwrite the user.** Generated configs are re-rendered on every start; user changes live in separate override files that Wagon R creates once and never touches again.
-4. **Small and native.** Rust + Tauri v2, ~3 MB installer.
-5. **Safe by default.** No admin rights except for explicit actions (hosts sync, trusting the mkcert CA, releasing reserved ports), each behind a visible button.
+4. **Small and native.** Rust + Tauri v2, a few-MB installer.
+5. **Modules, not bloat.** The native LAMP stack is the default module; Docker is opt-in and adds nothing to the machine until switched on.
+6. **Safe by default.** No admin rights except for explicit actions (hosts sync, trusting the mkcert CA, releasing reserved ports), each behind a visible button.
 
 ## Users
 
 - Solo PHP / WordPress / Laravel developers on Windows 10/11 x64.
 - Freelancers who need to show a local site to a client quickly (Cloudflare Tunnel).
 
-## Functional requirements (v0.1.x — shipped)
+## Functional requirements (shipped)
 
 | Area | Requirement |
 |---|---|
@@ -33,7 +36,9 @@ PHP developers on Windows want a one-click local stack (web server, PHP, MySQL, 
 | Ports | Conflict detection with owner program, PID and exe path; open folder; kill with confirmation; Windows reserved ranges detected; Tools → Ports lists all listeners. |
 | Sharing | Cloudflare Tunnel: quick `trycloudflare.com` URL per site, or `<site>.<domain>` with tunnel token + API token + domain. |
 | Data | Portable home next to the exe when installed to a user folder; migrate old `%USERPROFILE%\WagonR`; import a MySQL data folder by copying. |
-| App | Single instance, close to tray, autostart, splash screen, light/dark, EN/VI, About with donate links. |
+| More servers & runtimes | PostgreSQL and MongoDB from Downloads; Node.js / Python versions with shims; live MySQL import from another server; Dashboard with RAM/CPU per service. |
+| Docker (opt-in module) | Engine on dockerd in a WSL 2 distro (or a pipe/TCP endpoint); Overview, Projects (compose), Containers, Images, Volumes, Networks, Terminal, Files; `docker` shim for Windows terminals; import named volumes from Docker Desktop. Never modifies Docker Desktop. |
+| App | Single instance, close to tray, autostart, splash screen, light/dark, EN/VI, About with donate links, auto-update from GitHub Releases. |
 
 ## Non-functional requirements
 
@@ -43,9 +48,9 @@ PHP developers on Windows want a one-click local stack (web server, PHP, MySQL, 
 
 ## Out of scope (for now)
 
-macOS/Linux, code signing, auto-update, PostgreSQL/MongoDB servers, Node/Python version managers — see [project-roadmap.md](project-roadmap.md).
+macOS/Linux, code signing of the installer, installing Docker Engine into a distro — see [project-roadmap.md](project-roadmap.md).
 
 ## Success metrics
 
-- Fresh machine → `http://blog.test` served in under 3 minutes.
+- Fresh machine → `http://blog.wgt` served in under 3 minutes.
 - No service config edited by hand is ever lost on restart or upgrade.
