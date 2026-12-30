@@ -4,7 +4,7 @@
 //! - a Windows named pipe (`npipe:docker_engine`, `npipe:kiri`, Docker Desktop's pipe),
 //! - TCP (`tcp://127.0.0.1:2375`),
 //! - a WSL distro running dockerd (`wsl:Ubuntu`): each request goes through
-//!   `wsl.exe -u root -e python3` bridged to /var/run/docker.sock.
+//!   one long-lived `wsl.exe -u root -e python3` relay per distro (wslbridge.rs) to /var/run/docker.sock.
 //! No compose binary is needed for list/start/stop: compose projects are read from labels.
 
 use serde::Serialize;
@@ -14,7 +14,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
-const MAX_BODY: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_BODY: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Endpoint {
@@ -157,8 +157,6 @@ fn read_answer(r: &mut dyn Read) -> anyhow::Result<Resp> {
     }
 }
 
-const BRIDGE: &str = "import socket,sys;s=socket.socket(socket.AF_UNIX);s.connect('/var/run/docker.sock');s.sendall(sys.stdin.buffer.read());[(sys.stdout.buffer.write(b),sys.stdout.buffer.flush()) for b in iter(lambda:s.recv(65536),b'')]";
-
 fn hidden(cmd: &mut Command) -> &mut Command {
     #[cfg(windows)]
     {
@@ -192,32 +190,9 @@ fn roundtrip_blocking(ep: &Endpoint, req: &[u8], timeout: Duration) -> anyhow::R
             f.write_all(req)?;
             read_answer(&mut f)
         }
-        Endpoint::Wsl(d) => {
-            let mut c = Command::new("wsl.exe");
-            c.args(["-d", d, "-u", "root", "-e", "python3", "-u", "-c", BRIDGE])
-                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-            let mut child = hidden(&mut c).spawn().map_err(|e| anyhow::anyhow!("wsl.exe: {e}"))?;
-            {
-                let mut i = child.stdin.take().unwrap();
-                i.write_all(req)?;
-            } // stdin closed: the bridge sends and starts relaying
-            let mut out = child.stdout.take().unwrap();
-            let r = read_answer(&mut out);
-            let _ = child.kill();
-            let o = child.wait_with_output().ok();
-            match r {
-                Ok(r) => Ok(r),
-                Err(e) => {
-                    let err = o.map(|o| String::from_utf8_lossy(&o.stderr).to_string()).unwrap_or_default();
-                    if err.contains("No such file") || err.contains("ConnectionRefused") || err.contains("FileNotFoundError") {
-                        anyhow::bail!("dockerd is not running in {d}");
-                    }
-                    if err.contains("python3") && err.contains("not found") { anyhow::bail!("python3 is missing in {d}"); }
-                    let tail: String = err.lines().last().unwrap_or("").chars().take(200).collect();
-                    anyhow::bail!("{e}{}", if tail.is_empty() { String::new() } else { format!(" ({tail})") })
-                }
-            }
-        }
+        // One long-lived relay per distro (wslbridge.rs): a wsl.exe per request made
+        // WSL leak wslhost.exe processes until it refused new sessions.
+        Endpoint::Wsl(d) => crate::wslbridge::http(d, req, timeout),
     }
 }
 
@@ -426,6 +401,8 @@ pub fn ping(ep: &Endpoint, timeout: Duration) -> bool {
     request(ep, "GET", "/_ping", None, timeout).map(|r| r.status == 200).unwrap_or(false)
 }
 
+static LAST_AUTO: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
 /// Engine to use: the saved one, or the first that answers (never wakes a WSL distro).
 pub fn resolve(saved: &str) -> anyhow::Result<Endpoint> {
     let saved = saved.trim();
@@ -437,10 +414,15 @@ pub fn resolve(saved: &str) -> anyhow::Result<Endpoint> {
         let fast = match &ep { Endpoint::Pipe(n) => std::path::Path::new(&format!(r"\\.\pipe\{n}")).exists(), _ => true };
         if fast && ping(&ep, Duration::from_millis(1500)) { return Ok(ep); }
     }
+    // A distro whose relay is open is running: reuse it before listing distros.
+    if let Some(d) = LAST_AUTO.lock().unwrap().clone() {
+        let ep = Endpoint::Wsl(d.clone());
+        if crate::wslbridge::alive(&d) && ping(&ep, Duration::from_secs(3)) { return Ok(ep); }
+    }
     // A distro that is already running with dockerd (never starts a stopped one).
     for d in auto_wsl_candidates(&wsl_distros()) {
-        let ep = Endpoint::Wsl(d);
-        if ping(&ep, Duration::from_secs(3)) { return Ok(ep); }
+        let ep = Endpoint::Wsl(d.clone());
+        if ping(&ep, Duration::from_secs(3)) { *LAST_AUTO.lock().unwrap() = Some(d); return Ok(ep); }
     }
     anyhow::bail!("no-engine")
 }
@@ -1290,7 +1272,8 @@ pub fn parse_vm(txt: &str) -> VmStats {
 
 /// RAM / CPU / disk of the WSL distro that runs dockerd.
 pub fn wsl_stats(distro: &str) -> anyhow::Result<VmStats> {
-    let o = wsl_sh(distro, "head -3 /proc/meminfo; head -1 /proc/stat; sleep 0.5; head -1 /proc/stat; df -B1 /var/lib/docker 2>/dev/null | tail -1", 20)?;
+    // Polled every few seconds: through the relay, never a new wsl.exe.
+    let o = crate::wslbridge::sh(distro, "head -3 /proc/meminfo; head -1 /proc/stat; sleep 0.5; head -1 /proc/stat; df -B1 /var/lib/docker 2>/dev/null | tail -1", 20)?;
     Ok(parse_vm(&o))
 }
 

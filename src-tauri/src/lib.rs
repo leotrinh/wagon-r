@@ -18,6 +18,7 @@ pub mod sites;
 pub mod tunnel;
 pub mod ssl;
 pub mod vhost;
+pub mod wslbridge;
 
 use config::Settings;
 use discovery::Kind;
