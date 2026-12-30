@@ -390,6 +390,27 @@ mod tests {
         assert!(!alive(&d), "idle session was not closed");
     }
 
+    /// Live recovery: our relay's wsl.exe is killed from outside (as by wsl --shutdown);
+    /// the next request opens a new relay. Only our own process is killed.
+    /// WAGONR_WSL_DISTRO=Ubuntu cargo test --lib wslbridge::tests::live_recover -- --ignored --nocapture --exact
+    #[test]
+    #[ignore]
+    fn live_recover() {
+        let d = std::env::var("WAGONR_WSL_DISTRO").unwrap_or_else(|_| "Ubuntu".into());
+        let req = b"GET /_ping HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n";
+        assert_eq!(http(&d, req, Duration::from_secs(10)).unwrap().status, 200);
+        let pid = pool().lock().unwrap().get(&d).unwrap().child.lock().unwrap().id();
+        let k = Command::new("taskkill").args(["/F", "/PID", &pid.to_string()]).output().unwrap();
+        assert!(k.status.success());
+        let t = Instant::now();
+        while alive(&d) && t.elapsed() < Duration::from_secs(10) { std::thread::sleep(Duration::from_millis(100)); }
+        assert!(!alive(&d), "dead relay not noticed");
+        assert_eq!(http(&d, req, Duration::from_secs(15)).unwrap().status, 200);
+        let pid2 = pool().lock().unwrap().get(&d).unwrap().child.lock().unwrap().id();
+        assert_ne!(pid, pid2);
+        println!("recovered: relay {pid} killed, new relay {pid2}");
+    }
+
     /// Live keep: a distro WITH running containers keeps its session past IDLE.
     /// WAGONR_WSL_DISTRO=Ubuntu cargo test --lib wslbridge::tests::live_keep -- --ignored --nocapture
     #[test]
